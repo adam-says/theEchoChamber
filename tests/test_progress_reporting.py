@@ -218,9 +218,6 @@ class HarnessProgressWriterTests(unittest.TestCase):
                             for item in acceptance_failures(metrics)))
 
     def test_browser_startup_writer_failure_aborts_and_joins_worker(self) -> None:
-        config = benchmark.app.AppConfig(controller="rule", processing_block_ms=5.0,
-                                         ao_target_lead_ms=100.0)
-        config.validate()
         started_writers: list[_HarnessProgressWriter] = []
         original_init = _HarnessProgressWriter.__init__
 
@@ -229,6 +226,10 @@ class HarnessProgressWriterTests(unittest.TestCase):
             started_writers.append(writer)
 
         with tempfile.TemporaryDirectory() as directory:
+            config = benchmark.app.AppConfig(
+                controller="rule", processing_block_ms=5.0, ao_target_lead_ms=100.0,
+                record_dir=Path(directory) / "recordings")
+            config.validate()
             with patch.object(benchmark, "write_progress", side_effect=OSError("cannot write URL event")):
                 with patch.object(_HarnessProgressWriter, "__init__", capture_writer):
                     with self.assertRaisesRegex(RuntimeError, "progress diagnostics failed during browser startup"):
@@ -401,9 +402,6 @@ class HarnessProgressWriterTests(unittest.TestCase):
         shutil.rmtree(retained)
 
     def test_runtime_initializer_failure_cleans_started_progress_writer_and_ui_loop(self) -> None:
-        config = benchmark.app.AppConfig(controller="rule", processing_block_ms=5.0,
-                                         ao_target_lead_ms=100.0)
-        config.validate()
         captured: list[_Harness] = []
 
         def fail_runtime_initialization(harness, *_args, **_kwargs):
@@ -411,6 +409,10 @@ class HarnessProgressWriterTests(unittest.TestCase):
             raise RuntimeError("scheduler construction failed")
 
         with tempfile.TemporaryDirectory() as directory:
+            config = benchmark.app.AppConfig(
+                controller="rule", processing_block_ms=5.0, ao_target_lead_ms=100.0,
+                record_dir=Path(directory) / "recordings")
+            config.validate()
             with patch.object(_Harness, "_initialize_harness_runtime", fail_runtime_initialization):
                 with patch.object(benchmark._CountingUiHub, "client_count", new_callable=PropertyMock,
                                   return_value=2):

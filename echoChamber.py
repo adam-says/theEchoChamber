@@ -82,18 +82,9 @@ BASE_DIR: Final = Path(__file__).resolve().parent
 ESN_ARTIFACT: Final = BASE_DIR / "artifacts" / "esn_corrected_v1.npz"
 DEFAULT_MOCK_REPLAY: Final = BASE_DIR / "sample" / "test_AI0_CA3_AI1_CTX.h5"
 DEFAULT_HARDWARE_PROFILE: Final = BASE_DIR / "hardware_profiles" / "lab_pending_test.json"
-H5_FORMAT_TAG: Final = "echoChamber_H5_v5"
+H5_FORMAT_TAG: Final = "echoChamber_H5_v6"
 VALID_MODES: Final = {"control", "closed-loop"}
-VALID_STIM_MODES: Final = {"off", "passthrough", "threshold_pulse"}
-RECORDED_MODE_VALUES: Final = {
-    ("control", "off"): 0.0,
-    ("control", "passthrough"): 0.0,
-    ("control", "threshold_pulse"): 0.0,
-    ("closed-loop", "off"): 1.0,
-    ("closed-loop", "passthrough"): 2.0,
-    ("closed-loop", "threshold_pulse"): 3.0,
-}
-
+VALID_STIM_MODES: Final = {"off", "threshold_pulse"}
 # Scope/dummy-load tests only. Set this back to False before connecting AO to
 # an isolator, electrode, or any biological preparation.
 DRY_TEST_ALLOW_SUSTAINED_AO = False
@@ -152,18 +143,13 @@ def pulse_amplitude_limit_v(safety: SafetyConfig, sample_rate_hz: int,
                             pulse_frequency_hz: float = 100.0,
                             refractory_s: float = 0.5,
                             max_rate_hz: float = 2.0) -> float:
-    """Conservatively cap fixed-pulse AO volts against the complete safety profile."""
-    pulse_samples = max(1, int(round(pulse_duration_ms * sample_rate_hz / 1000.0)))
-    waveform = np.sin(2 * np.pi * pulse_frequency_hz
-                      * np.arange(pulse_samples, dtype=np.float64) / sample_rate_hz)
-    unit_area_v_s = float(np.sum(np.abs(waveform)) / sample_rate_hz)
-    unit_slew_v_per_s = float(np.max(np.abs(np.diff(np.r_[0.0, waveform, 0.0]))) * sample_rate_hz)
-    limit = min(safety.max_command_v,
-                safety.max_slew_v_per_s / max(unit_slew_v_per_s, np.finfo(float).eps))
+    """Cap a digital isolator trigger by voltage, width, and duty constraints.
+
+    Rectangular logic triggers intentionally have fast edges and non-zero area;
+    the analog waveform slew/area limits therefore do not apply to this path.
+    """
+    limit = safety.max_command_v
     if not safety.allow_sustained_output_for_dry_test:
-        pulse_count = max(1, int(math.ceil(safety.area_window_s / refractory_s)))
-        if unit_area_v_s > 0:
-            limit = min(limit, safety.max_abs_area_v_s / (pulse_count * unit_area_v_s))
         if pulse_duration_ms / 1000.0 > safety.max_consecutive_active_s:
             return 0.0
         if max_rate_hz * pulse_duration_ms / 1000.0 > safety.max_active_fraction:
@@ -199,9 +185,12 @@ class AppConfig:
     pulse_window_sec: float = DEFAULT_PULSE_WINDOW_SEC
     # CONFIRMED PENDING TEST: trigger either positive or negative excursions.
     pulse_polarity: str = "absolute"
+    trigger_duration_ms: float = 5.0
+    trigger_polarity: str = "active_high"
+    trigger_refractory_s: float = 0.5
     esn_backend: str = "auto"
     model_artifact: Path = ESN_ARTIFACT
-    controller: str = "esn"
+    controller: str = "none"
     controller_config: Optional[Path] = None
     controller_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     hardware_profile: Optional[Path] = None
@@ -295,10 +284,14 @@ class AppConfig:
             raise ValueError("pulse_window_sec must be finite and at least one second")
         if self.pulse_polarity not in {"absolute", "positive", "negative"}:
             raise ValueError("pulse_polarity must be absolute, positive, or negative")
+        if (not math.isfinite(self.trigger_duration_ms) or self.trigger_duration_ms <= 0
+                or not math.isfinite(self.trigger_refractory_s) or self.trigger_refractory_s < 0
+                or self.trigger_polarity not in {"active_high", "active_low"}):
+            raise ValueError("invalid stimulus-isolator trigger configuration")
         if self.esn_backend not in {"auto", "numpy", "numba"}:
             raise ValueError("esn_backend must be auto, numpy, or numba")
-        if self.controller not in {"esn", "rule", "pid"}:
-            raise ValueError("controller must be esn, rule, or pid")
+        if self.controller not in {"none", "rule", "pid", "esn"}:
+            raise ValueError("controller must be none, rule, pid, or esn")
         if self.controller_config is not None and not self.controller_config.is_file():
             raise FileNotFoundError(self.controller_config)
         if self.mock_replay_data is not None and self.mock_replay_data.sample_rate_hz != self.sample_rate:
@@ -332,7 +325,7 @@ class StateSnapshot:
     esn_ready: bool
     electrode_labels: tuple[str, str]
     ctx_index: int
-    controller: str = "esn"
+    controller: str = "none"
     generation: int = 0
     controller_ready: bool = False
     transition_pending: bool = False
@@ -340,17 +333,52 @@ class StateSnapshot:
     calibration_epoch: int = 0
     controller_settings: tuple[tuple[str, Any], ...] = ()
     input_mapping_locked: bool = False
+    trigger_duration_ms: float = 5.0
+    trigger_polarity: str = "active_high"
+    trigger_refractory_s: float = 0.5
+
+
+def state_message(snapshot: StateSnapshot) -> dict[str, Any]:
+    """Authoritative UI state returned after every command."""
+    return {
+        "is_recording": snapshot.recording,
+        "is_acquiring": snapshot.acquiring,
+        "mode": snapshot.mode,
+        "controller": snapshot.controller,
+        "controller_ready": snapshot.controller_ready,
+        "controller_calibrated": snapshot.controller_calibrated,
+        "controller_settings": dict(snapshot.controller_settings),
+        "transition_pending": snapshot.transition_pending,
+        "config_generation": snapshot.generation,
+        "stim_mode": snapshot.stim_mode,
+        "stim_gain": snapshot.stim_gain,
+        "pulse_threshold_std": snapshot.pulse_threshold_std,
+        "pulse_window_sec": snapshot.pulse_window_sec,
+        "pulse_polarity": snapshot.pulse_polarity,
+        "armed": snapshot.armed,
+        "fault": snapshot.fault,
+        "esn_ready": snapshot.esn_ready,
+        "channels": list(snapshot.electrode_labels),
+        "cortex_ai": f"ai{snapshot.ctx_index}",
+        "input_mapping_locked": snapshot.input_mapping_locked,
+        "trigger_duration_ms": snapshot.trigger_duration_ms,
+        "trigger_polarity": snapshot.trigger_polarity,
+        "trigger_refractory_s": snapshot.trigger_refractory_s,
+    }
 
 
 class RuntimeState:
     def __init__(self, *, esn_ready: bool, start_paused: bool,
                  electrode_labels: tuple[str, str], ctx_index: int,
                  pulse_threshold_std: float, pulse_window_sec: float,
-                 pulse_polarity: str = "absolute", controller: str = "esn",
+                 pulse_polarity: str = "absolute", controller: str = "none",
                  controller_ready: Optional[dict[str, bool]] = None,
                  controller_settings: Optional[dict[str, dict[str, Any]]] = None,
                  pulse_max_amplitude_v: float = 10.0,
-                 input_mapping_locked: bool = False) -> None:
+                 input_mapping_locked: bool = False,
+                 trigger_duration_ms: float = 5.0,
+                 trigger_polarity: str = "active_high",
+                 trigger_refractory_s: float = 0.5) -> None:
         self._lock = threading.RLock()
         self._running = True
         self._acquiring = not start_paused
@@ -365,14 +393,17 @@ class RuntimeState:
         self._fault: Optional[str] = None
         self._esn_ready = esn_ready
         self._controller = controller
-        self._controller_ready = dict(controller_ready or {"esn": esn_ready, "rule": True, "pid": True})
-        self._controller_calibrated = {"esn": esn_ready, "rule": False, "pid": False}
+        self._controller_ready = dict(controller_ready or {"none": True, "esn": esn_ready, "rule": True, "pid": True})
+        self._controller_calibrated = {"none": True, "esn": esn_ready, "rule": False, "pid": False}
         self._generation = 0
         self._transition_pending = False
         self._calibration_epoch = 0
         self._pulse_max_amplitude_v = float(pulse_max_amplitude_v)
         self._controller_settings = {name: dict(value) for name, value in (controller_settings or {}).items()}
         self._input_mapping_locked = bool(input_mapping_locked)
+        self._trigger_duration_ms = float(trigger_duration_ms)
+        self._trigger_polarity = str(trigger_polarity)
+        self._trigger_refractory_s = float(trigger_refractory_s)
         self._prepared_controllers: dict[str, Any] = {}
         self._settings_revisions: dict[str, int] = {name: 0 for name in self._controller_settings}
         self._installed_settings_revisions: dict[str, int] = dict(self._settings_revisions)
@@ -405,7 +436,38 @@ class RuntimeState:
                 self._calibration_epoch,
                 tuple(sorted(self._controller_settings.get(self._controller, {}).items())),
                 self._input_mapping_locked,
+                self._trigger_duration_ms,
+                self._trigger_polarity,
+                self._trigger_refractory_s,
             )
+
+    def set_output_settings(self, *, amplitude_v: float, duration_ms: float,
+                            polarity: str, refractory_s: float) -> None:
+        if not all(math.isfinite(value) for value in (amplitude_v, duration_ms, refractory_s)):
+            raise ValueError("trigger level, duration, and minimum interval must be finite numbers")
+        if not 0 <= amplitude_v <= self._pulse_max_amplitude_v:
+            raise ValueError(
+                f"trigger level must be between 0 and {self._pulse_max_amplitude_v:g} V")
+        if duration_ms <= 0:
+            raise ValueError("trigger duration must be greater than 0 ms")
+        if refractory_s < 0:
+            raise ValueError("trigger minimum interval cannot be negative")
+        if polarity not in {"active_high", "active_low"}:
+            raise ValueError("trigger polarity must be active_high or active_low")
+        with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing trigger settings")
+            changed = (float(amplitude_v), float(duration_ms), polarity, float(refractory_s)) != (
+                self._stim_gain, self._trigger_duration_ms, self._trigger_polarity,
+                self._trigger_refractory_s)
+            self._stim_gain = float(amplitude_v)
+            self._trigger_duration_ms = float(duration_ms)
+            self._trigger_polarity = polarity
+            self._trigger_refractory_s = float(refractory_s)
+            self._stim_mode = "off" if self._controller == "none" else "threshold_pulse"
+            if changed:
+                self._generation += 1
+                self._transition_pending = True
 
     def lock_input_mapping(self) -> None:
         with self._lock:
@@ -444,7 +506,7 @@ class RuntimeState:
         if mode not in VALID_MODES:
             raise ValueError(f"invalid mode: {mode}")
         with self._lock:
-            if mode == "closed-loop" and not self._controller_ready.get(self._controller, False):
+            if mode == "closed-loop" and self._controller != "none" and not self._controller_ready.get(self._controller, False):
                 raise ValueError(f"closed-loop unavailable: {self._controller} controller is not ready")
             if mode == "closed-loop" and self._fault:
                 raise ValueError("closed-loop unavailable while faulted")
@@ -464,8 +526,10 @@ class RuntimeState:
         if not math.isfinite(gain) or not 0 <= gain <= max_gain:
             raise ValueError(f"stim_gain must be finite and in [0, {max_gain}]")
         with self._lock:
-            if self._controller in {"rule", "pid"} and stim_mode not in {"off", "threshold_pulse"}:
-                raise ValueError("Rule and PID controllers use fixed pulse output")
+            if self._armed:
+                raise ValueError("disarm output before changing trigger settings")
+            if stim_mode == "threshold_pulse" and self._controller == "none":
+                raise ValueError("select a controller before enabling pulse output")
             if (stim_mode, float(gain)) != (self._stim_mode, self._stim_gain):
                 self._generation += 1
                 self._transition_pending = True
@@ -482,6 +546,8 @@ class RuntimeState:
                     raise ValueError("cannot arm stimulation while faulted")
                 if not self._acquiring or self._mode != "closed-loop":
                     raise ValueError("start acquisition and closed-loop computation before arming")
+                if self._controller == "none":
+                    raise ValueError("select a controller before arming")
                 if self._stim_mode == "off" or self._stim_gain <= 0:
                     raise ValueError("select a non-zero stimulation mode and gain before arming")
                 if not self._controller_ready.get(self._controller, False):
@@ -503,9 +569,11 @@ class RuntimeState:
             self._armed = bool(value)
 
     def set_controller(self, controller: str) -> bool:
-        if controller not in {"esn", "rule", "pid"}:
-            raise ValueError("controller must be esn, rule, or pid")
+        if controller not in {"none", "rule", "pid", "esn"}:
+            raise ValueError("controller must be none, rule, pid, or esn")
         with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing controller")
             if self._fault and controller != self._controller:
                 raise ValueError("cannot switch controller while faulted")
             if not self._controller_ready.get(controller, False):
@@ -513,6 +581,7 @@ class RuntimeState:
             if controller == self._controller:
                 return False
             self._controller = controller
+            self._stim_mode = "off" if controller == "none" else "threshold_pulse"
             self._armed = False
             self._generation += 1
             self._transition_pending = True
@@ -520,6 +589,8 @@ class RuntimeState:
 
     def set_controller_settings(self, controller: str, settings: dict[str, Any], prepared: Any) -> None:
         with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing controller settings")
             if controller != self._controller:
                 raise ValueError("settings can only be applied to the selected controller")
             old = self._controller_settings.get(controller, {})
@@ -576,6 +647,8 @@ class RuntimeState:
         if not math.isfinite(value) or not 0 < value <= 20:
             raise ValueError("pulse threshold must be finite and in (0, 20] standard deviations")
         with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing controller settings")
             if value != self._pulse_threshold_std:
                 self._generation += 1
                 self._transition_pending = True
@@ -586,6 +659,8 @@ class RuntimeState:
         if not math.isfinite(value) or not 1 <= value <= 120:
             raise ValueError("pulse baseline window must be finite and between 1 and 120 seconds")
         with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing controller settings")
             if value != self._pulse_window_sec:
                 self._generation += 1
                 self._transition_pending = True
@@ -596,6 +671,8 @@ class RuntimeState:
         if value not in {"absolute", "positive", "negative"}:
             raise ValueError("pulse polarity must be absolute, positive, or negative")
         with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing controller settings")
             if value != self._pulse_polarity:
                 self._generation += 1
                 self._transition_pending = True
@@ -607,20 +684,11 @@ class RuntimeState:
         if channel not in {"ai0", "ai1"}:
             raise ValueError("Cortex channel must be ai0 or ai1")
         with self._lock:
-            if self._input_mapping_locked:
-                raise ValueError("Cortex/CA3 mapping is fixed by the calibrated mV input source")
             if self._recording:
                 raise ValueError("stop recording before changing the Cortex/CA3 channel assignment")
             self._ctx_index = 0 if channel == "ai0" else 1
-            cortex_label = next((label for label in self._electrode_labels
-                                 if any(key in label.casefold() for key in ("cortex", "ctx", "ec"))), "Cortex")
-            ca3_label = next((label for label in self._electrode_labels if "ca3" in label.casefold()), "CA3")
-            self._electrode_labels = ((cortex_label, ca3_label) if self._ctx_index == 0
-                                      else (ca3_label, cortex_label))
-            self._generation += 1
-            self._transition_pending = True
-            self._calibration_epoch += 1
-            self._controller_calibrated.update({"rule": False, "pid": False})
+            self._electrode_labels = (("Cortex", "CA3") if self._ctx_index == 0
+                                      else ("CA3", "Cortex"))
             return self._electrode_labels
 
     def update_controller_calibration(self, controller: str, calibrated: bool, *,
@@ -812,9 +880,10 @@ class EsnRuntime:
 
 
 class StimulusSafetyAdapter:
-    def __init__(self, config: SafetyConfig, sample_rate: int) -> None:
+    def __init__(self, config: SafetyConfig, sample_rate: int, *, digital_trigger: bool = False) -> None:
         self.config = config
         self.sample_rate = sample_rate
+        self.digital_trigger = bool(digital_trigger)
         self.previous_v = 0.0
         self.area_history: deque[float] = deque(maxlen=max(1, int(config.area_window_s * sample_rate)))
         self.active_history: deque[int] = deque(maxlen=max(1, int(config.area_window_s * sample_rate)))
@@ -840,7 +909,8 @@ class StimulusSafetyAdapter:
         This evaluates a copy of current safety history so it can reserve safe
         future output without advancing the live history ahead of the AO clock.
         """
-        candidate = StimulusSafetyAdapter(self.config, self.sample_rate)
+        candidate = StimulusSafetyAdapter(
+            self.config, self.sample_rate, digital_trigger=self.digital_trigger)
         candidate.previous_v = self.previous_v
         candidate.area_history = deque(self.area_history, maxlen=self.area_history.maxlen)
         candidate.active_history = deque(self.active_history, maxlen=self.active_history.maxlen)
@@ -858,21 +928,26 @@ class StimulusSafetyAdapter:
         command_limit = self.config.max_command_v
         if signal_v.size and (np.any(signal_v > command_limit) or np.any(signal_v < -command_limit)):
             signal_v = np.clip(signal_v, -command_limit, command_limit)
-        max_step = self.config.max_slew_v_per_s / self.sample_rate
-        safe = np.empty_like(signal_v)
-        previous = self.previous_v
-        for index, value in enumerate(signal_v):
-            delta = float(value) - previous
-            if delta > max_step:
-                previous += max_step
-            elif delta < -max_step:
-                previous -= max_step
-            else:
-                previous = float(value)
-            safe[index] = previous
+        if self.digital_trigger:
+            safe = signal_v.copy()
+            previous = float(safe[-1]) if safe.size else self.previous_v
+        else:
+            max_step = self.config.max_slew_v_per_s / self.sample_rate
+            safe = np.empty_like(signal_v)
+            previous = self.previous_v
+            for index, value in enumerate(signal_v):
+                delta = float(value) - previous
+                if delta > max_step:
+                    previous += max_step
+                elif delta < -max_step:
+                    previous -= max_step
+                else:
+                    previous = float(value)
+                safe[index] = previous
         self.previous_v = float(safe[-1]) if safe.size else self.previous_v
 
         dt_s = 1.0 / self.sample_rate
+        max_consecutive_active = self.consecutive_active
         for value in safe:
             area = float(value) * dt_s
             if len(self.area_history) == self.area_history.maxlen:
@@ -885,18 +960,20 @@ class StimulusSafetyAdapter:
             self.active_history.append(active)
             self.active_count += active
             self.consecutive_active = self.consecutive_active + 1 if active else 0
+            max_consecutive_active = max(max_consecutive_active, self.consecutive_active)
 
         if not self.config.allow_sustained_output_for_dry_test:
             # The tolerance only makes the incremental rolling sum more
             # conservative at a floating-point boundary.
             area_tolerance = max(1e-15, abs(self.area_sum_v_s) * 8 * np.finfo(float).eps)
-            if abs(self.area_sum_v_s) > self.config.max_abs_area_v_s - area_tolerance:
+            if (not self.digital_trigger
+                    and abs(self.area_sum_v_s) > self.config.max_abs_area_v_s - area_tolerance):
                 return self._trip(safe.size, "net command area limit exceeded")
             if len(self.active_history) == self.active_history.maxlen and (
                 self.active_count / len(self.active_history) > self.config.max_active_fraction
             ):
                 return self._trip(safe.size, "stimulation duty-cycle limit exceeded")
-            if self.consecutive_active > int(self.config.max_consecutive_active_s * self.sample_rate):
+            if max_consecutive_active > int(self.config.max_consecutive_active_s * self.sample_rate):
                 return self._trip(safe.size, "continuous stimulation limit exceeded")
 
         self.last_reason = None
@@ -934,6 +1011,7 @@ class RecordBlock:
     controller_id: str = "esn"
     config_generation: int = 0
     controller_diagnostics: Optional[dict[str, Any]] = None
+    armed_settings_json: str = "{}"
 
 
 @dataclass(frozen=True)
@@ -975,6 +1053,7 @@ class H5Recorder:
         self._diagnostics_dataset: Optional[h5py.Dataset] = None
         self._controller_dataset: Optional[h5py.Dataset] = None
         self._mode_dataset: Optional[h5py.Dataset] = None
+        self._arming_dataset: Optional[h5py.Dataset] = None
         self._pulse_dataset: Optional[h5py.Dataset] = None
         self._gap_dataset: Optional[h5py.Dataset] = None
         self._data_path: Optional[Path] = None
@@ -1065,7 +1144,7 @@ class H5Recorder:
             meta.update({
                 "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "data_file": self._data_path.name,
-                "format": "Echo Chamber HDF5 v5; hardware-indexed signals and sparse events",
+                "format": "Echo Chamber HDF5 v6; armed-mode controller configuration events",
                 "format_tag": H5_FORMAT_TAG,
                 "ao_pipeline_delay_samples": self.config.ao_lead_samples,
                 "ao_pipeline_delay_seconds": self.config.ao_lead_samples / self.config.sample_rate,
@@ -1153,6 +1232,13 @@ class H5Recorder:
                 "mode_changes", shape=(0,), maxshape=(None,), chunks=(128,),
                 dtype=np.dtype([("sample_offset", "<u8"), ("mode", "u1")]), **compression,
             )
+            self._arming_dataset = events.create_dataset(
+                "armed_controller_configs", shape=(0,), maxshape=(None,), chunks=(64,),
+                dtype=np.dtype([
+                    ("sample_offset", "<u8"), ("config_generation", "<u8"),
+                    ("controller_id", "S16"), ("settings_json", "S4096"),
+                ]), **compression,
+            )
             self._pulse_dataset = events.create_dataset(
                 "pulses", shape=(0,), maxshape=(None,), chunks=(128,),
                 dtype=np.dtype([
@@ -1168,7 +1254,7 @@ class H5Recorder:
                 ]), **compression,
             )
             self._file.attrs["schema"] = "echo-chamber-recording"
-            self._file.attrs["schema_version"] = 5
+            self._file.attrs["schema_version"] = 6
             self._file.attrs["format_tag"] = H5_FORMAT_TAG
             self._file.attrs["metadata_json"] = json.dumps(meta, default=str)
             self._file.attrs["sample_rate_hz"] = self.config.sample_rate
@@ -1193,13 +1279,18 @@ class H5Recorder:
                 self._accepting = True
             return self._data_path
 
-    def set_electrode_labels(self, labels: tuple[str, str]) -> None:
+    def set_electrode_labels(self, labels: tuple[str, str], *, ctx_index: int | None = None) -> None:
         """Apply a UI assignment to the next recording's metadata."""
         with self._lock:
             if self._accepting or self._file:
                 raise RuntimeError("cannot change recording labels while recording")
-            self.metadata["configuration"] = dict(self.metadata["configuration"], electrode_labels=list(labels))
-            self.config = dataclasses.replace(self.config, electrode_labels=labels)
+            updates: dict[str, Any] = {"electrode_labels": list(labels)}
+            replace_updates: dict[str, Any] = {"electrode_labels": labels}
+            if ctx_index is not None:
+                updates["ctx_index"] = int(ctx_index)
+                replace_updates["ctx_index"] = int(ctx_index)
+            self.metadata["configuration"] = dict(self.metadata["configuration"], **updates)
+            self.config = dataclasses.replace(self.config, **replace_updates)
 
     def submit(self, block: RecordBlock) -> None:
         started = time.perf_counter_ns()
@@ -1380,7 +1471,7 @@ class H5Recorder:
                 self._file.close()
                 self._file = None
                 self._ai_dataset = self._electrode_dataset = self._ao_dataset = self._actual_dataset = None
-                self._diagnostics_dataset = self._mode_dataset = None
+                self._diagnostics_dataset = self._mode_dataset = self._arming_dataset = None
                 self._controller_dataset = None
                 self._pulse_dataset = self._gap_dataset = None
         with self._admission_lock:
@@ -1574,12 +1665,14 @@ class H5Recorder:
         dataset[start:] = records
 
     def _append_block_records(self, item: RecordBlock, offset: int) -> tuple[
-            Optional[np.ndarray], Optional[np.ndarray], np.ndarray, np.ndarray, Optional[np.ndarray]]:
+            Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], np.ndarray,
+            np.ndarray, Optional[np.ndarray]]:
         """Prepare one block's ordered rows; the batch writer performs all HDF5 appends."""
         assert self._file is not None
         count = item.ai.shape[1]
         gap_record = None
         mode_record = None
+        arming_record = None
         pulse_record = None
         if self._last_source_end is None:
             self._file.attrs.modify("first_ai_sample_index", np.uint64(item.sample_index))
@@ -1592,6 +1685,11 @@ class H5Recorder:
         mode = int(item.mode_value)
         if mode != self._last_mode:
             mode_record = np.asarray([(offset, mode)], dtype=self._mode_dataset.dtype)
+            if mode == 1:
+                arming_record = np.asarray([(
+                    offset, item.config_generation, item.controller_id.encode()[:16],
+                    item.armed_settings_json.encode()[:4096],
+                )], dtype=self._arming_dataset.dtype)
             self._last_mode = mode
 
         diagnostic = np.asarray([(
@@ -1639,22 +1737,25 @@ class H5Recorder:
                 offset, item.sample_index,
                 self._finite_mean(item.pulse_threshold), self._finite_mean(item.pulse_peak),
             )], dtype=self._pulse_dataset.dtype)
-        return gap_record, mode_record, diagnostic, controller_record, pulse_record
+        return gap_record, mode_record, arming_record, diagnostic, controller_record, pulse_record
 
     def _append_block_record_batch(self, batch: list[RecordBlock], start: int) -> None:
         """Append each block-metadata dataset once, preserving source block order."""
         gaps: list[np.ndarray] = []
         modes: list[np.ndarray] = []
+        arming_configs: list[np.ndarray] = []
         diagnostics: list[np.ndarray] = []
         controllers: list[np.ndarray] = []
         pulses: list[np.ndarray] = []
         offset = start
         for item in batch:
-            gap, mode, diagnostic, controller, pulse = self._append_block_records(item, offset)
+            gap, mode, arming, diagnostic, controller, pulse = self._append_block_records(item, offset)
             if gap is not None:
                 gaps.append(gap)
             if mode is not None:
                 modes.append(mode)
+            if arming is not None:
+                arming_configs.append(arming)
             diagnostics.append(diagnostic)
             controllers.append(controller)
             if pulse is not None:
@@ -1662,6 +1763,7 @@ class H5Recorder:
             offset += item.ai.shape[1]
         for dataset, rows in (
             (self._gap_dataset, gaps), (self._mode_dataset, modes),
+            (self._arming_dataset, arming_configs),
             (self._diagnostics_dataset, diagnostics), (self._controller_dataset, controllers),
             (self._pulse_dataset, pulses),
         ):
@@ -1936,7 +2038,8 @@ class ProcessingCore:
         self.hub = hub
         self.event_loop = event_loop
         self.telemetry = telemetry
-        self.safety = StimulusSafetyAdapter(config.safety, config.sample_rate)
+        self.safety = StimulusSafetyAdapter(
+            config.safety, config.sample_rate, digital_trigger=True)
         self.sample_index = 0
         self._ui_input_signature: tuple[Any, ...] = ()
         self.last_ui_ns = time.perf_counter_ns()
@@ -1967,7 +2070,20 @@ class ProcessingCore:
             controller.step(warm_input)
             controller.reset(keep_calibration=False)
         self.controller_config = settings.get(config.controller, {})
-        self.actuator = PulseActuator()
+        self.actuator = PulseActuator(
+            pulse_duration_ms=initial_state.trigger_duration_ms,
+            refractory_s=initial_state.trigger_refractory_s,
+            polarity=initial_state.trigger_polarity,
+        )
+        self.preview_actuator = PulseActuator(
+            pulse_duration_ms=initial_state.trigger_duration_ms,
+            refractory_s=initial_state.trigger_refractory_s,
+            polarity=initial_state.trigger_polarity,
+        )
+        self._output_settings_signature = (
+            initial_state.trigger_duration_ms, initial_state.trigger_polarity,
+            initial_state.trigger_refractory_s,
+        )
         self._last_source_end: Optional[int] = None
         self._feedback = ActuatorFeedback(True, "initial", armed=False)
         self._last_controller_generation = -1
@@ -2142,8 +2258,6 @@ class ProcessingCore:
         input_labels: Optional[tuple[str, str]] = None,
         input_ctx_index: Optional[int] = None,
     ) -> tuple[np.ndarray, np.ndarray, float, Optional[str]]:
-        if input_is_electrode_mV and input_ctx_index is not None:
-            self.state.lock_input_mapping()
         snapshot = self.state.snapshot()
         self.last_processed_generation = snapshot.generation
         # Each submitted AO command owns only events proposed by this exact
@@ -2235,6 +2349,20 @@ class ProcessingCore:
             self._active_mode = snapshot.mode
 
         if snapshot.generation != self._last_controller_generation and not snapshot.transition_pending:
+            output_signature = (snapshot.trigger_duration_ms, snapshot.trigger_polarity,
+                                snapshot.trigger_refractory_s)
+            if output_signature != self._output_settings_signature:
+                self.actuator = PulseActuator(
+                    pulse_duration_ms=snapshot.trigger_duration_ms,
+                    refractory_s=snapshot.trigger_refractory_s,
+                    polarity=snapshot.trigger_polarity,
+                )
+                self.preview_actuator = PulseActuator(
+                    pulse_duration_ms=snapshot.trigger_duration_ms,
+                    refractory_s=snapshot.trigger_refractory_s,
+                    polarity=snapshot.trigger_polarity,
+                )
+                self._output_settings_signature = output_signature
             feature_changed = feature_signature != self._feature_signature
             outgoing = self.controllers.get(self._active_controller)
             for name, controller in self.controllers.items():
@@ -2278,15 +2406,18 @@ class ProcessingCore:
             self.actuator.disarm()
             self.actuator.cancel_uncommitted()
             self.actuator.reset(preserve_refractory=True)
+            self.preview_actuator.disarm()
+            self.preview_actuator.reset(preserve_refractory=True)
             self._last_controller_generation = snapshot.generation
 
         diagnostics: dict[str, Any] = {}
         command = np.zeros((1, self.config.chunk_size), dtype=np.float64)
+        controller_preview = np.zeros((1, self.config.chunk_size), dtype=np.float64)
         accounting_command = np.zeros(self.config.chunk_size, dtype=np.float64)
         possible_accounted: list[tuple[str, int, int, dict[str, int | str | None]]] = []
         fault_finalized_accounts: tuple[tuple[str, int, int], ...] = ()
         if (not snapshot.transition_pending and snapshot.acquiring and snapshot.mode == "closed-loop"
-                and snapshot.fault is None):
+                and snapshot.controller != "none" and snapshot.fault is None):
             controller = self.controllers.get(snapshot.controller)
             if controller is None:
                 self.state.fault(f"selected controller {snapshot.controller} is unavailable")
@@ -2314,7 +2445,7 @@ class ProcessingCore:
                                            for i, label in enumerate(snapshot.electrode_labels)),
                 latest_sample_index=source_sample_index + self.config.chunk_size - 1,
                 region="CA3", generation=snapshot.generation, feedback=dataclasses.replace(
-                    self._feedback, armed=bool(snapshot.armed)),
+                    self._feedback, accepted=True, reason="preview", armed=True),
             )
             started = time.perf_counter_ns()
             result = controller.step(inp)
@@ -2336,6 +2467,21 @@ class ProcessingCore:
                 pulse_peak.fill(peak)
                 pulse_fired.fill(float(fired))
                 diagnostics.update({"threshold_mV": threshold, "peak_mV": peak, "pulse_fired": bool(fired)})
+            self.preview_actuator.arm()
+            # A zero physical trigger level must not hide the controller's proposed
+            # timing.  Until a hardware level is configured, render preview pulses
+            # at a normalized 1 V while keeping the real AO command safely at zero.
+            preview_amplitude_v = snapshot.stim_gain if snapshot.stim_gain > 0 else 1.0
+            preview_result = self.preview_actuator.process(
+                result.action, first_sample_index=source_sample_index,
+                sample_count=self.config.chunk_size, sample_rate_hz=self.config.sample_rate,
+                armed=True, validity_mask=valid, amplitude_v=preview_amplitude_v,
+                generation=snapshot.generation, scheduler_lead_samples=0,
+                latest_sample_index=source_sample_index + self.config.chunk_size - 1,
+                controller_id=snapshot.controller,
+            )
+            controller_preview = preview_result.waveform_v.reshape(1, -1)
+            self.preview_actuator.complete_preview()
             with self._actuator_lock:
                 if snapshot.armed:
                     self.actuator.arm()
@@ -2536,13 +2682,29 @@ class ProcessingCore:
             self._last_source_end = source_sample_index + self.config.chunk_size
 
         if snapshot.recording and snapshot.acquiring:
+            armed_settings = {
+                "controller": snapshot.controller,
+                "controller_settings": dict(snapshot.controller_settings),
+                "pulse_detection": {
+                    "threshold_std": snapshot.pulse_threshold_std,
+                    "baseline_window_s": snapshot.pulse_window_sec,
+                    "polarity": snapshot.pulse_polarity,
+                },
+                "trigger": {
+                    "level_V": snapshot.stim_gain,
+                    "duration_ms": snapshot.trigger_duration_ms,
+                    "polarity": snapshot.trigger_polarity,
+                    "minimum_interval_s": snapshot.trigger_refractory_s,
+                },
+            }
             self.recorder.submit(RecordBlock(
                 source_sample_index, command_target_index, recording_ai.copy(), raw.copy(), model_esn.copy(),
                 pulse_threshold.copy(), pulse_peak.copy(), pulse_fired.copy(), safe.copy(),
                 actual_stim.copy() if actual_stim is not None else None,
                 snapshot.armed,
-                RECORDED_MODE_VALUES[(snapshot.mode, snapshot.stim_mode)],
+                float(snapshot.armed),
                 electrode_lfp_mv.copy(), snapshot.controller, snapshot.generation, diagnostics,
+                json.dumps(armed_settings, sort_keys=True, separators=(",", ":")),
             ))
         self._last_diagnostics = diagnostics
         if snapshot.acquiring:
@@ -2550,21 +2712,10 @@ class ProcessingCore:
             self._source_interpretation_signature = source_interpretation_signature
             self._observed_calibration_epoch = snapshot.calibration_epoch
 
-        # Display-only pulse context: centre the model output for legibility,
-        # then show its adaptive threshold relative to that same baseline.
-        # This does not affect thresholding, safety, or AO output.
-        if snapshot.stim_mode == "threshold_pulse" and np.all(np.isfinite(model_esn)):
-            baseline = float(np.mean(model_esn))
-            preview = ((model_esn - baseline) * snapshot.stim_gain
-                       * self.config.ao_command_gain_v_per_esn_unit)
-            threshold_preview = np.full_like(
-                preview,
-                (threshold - baseline) * snapshot.stim_gain
-                * self.config.ao_command_gain_v_per_esn_unit,
-            )
-        else:
-            preview = np.full_like(safe, np.nan)
-            threshold_preview = np.full_like(safe, np.nan)
+        # Display-only proposed trigger waveform. Physical AO remains exactly
+        # zero until output is explicitly armed.
+        preview = controller_preview if snapshot.controller != "none" else np.full_like(safe, np.nan)
+        threshold_preview = np.full_like(safe, np.nan)
         self._input_source_kind = ("electrode_mV" if input_is_electrode_mV else "ni_ai_raw_V")
         self._ui_input_signature = (
             tuple(snapshot.electrode_labels), int(snapshot.ctx_index), labels, roles,
@@ -2648,7 +2799,7 @@ class AsyncUiProcessingCore(ProcessingCore):
         self._ui_stopping = threading.Event()
         self._display_step = max(1, int(self.config.visual_downsample))
         self._display_capacity_points = max(1, int(math.ceil(
-            self.config.sample_rate * self.config.ui_interval_s / self._display_step
+            self.config.sample_rate * max(1.0, self.config.ui_interval_s * 4) / self._display_step
         )))
         self._display_ring = UiDisplayRing(self._display_capacity_points)
         self._display_sequence = 0
@@ -2729,7 +2880,7 @@ class AsyncUiProcessingCore(ProcessingCore):
                 packet = json.dumps(json_safe({
                     "ai": job.ai,
                     "ao": job.ao,
-                    "passthrough_preview": job.preview,
+                    "trigger_preview": job.preview,
                     "pulse_threshold_preview": job.threshold,
                     "sample_indices": job.sample_indices,
                     "visual_sample_step": self._display_step,
@@ -2753,6 +2904,9 @@ class AsyncUiProcessingCore(ProcessingCore):
                     "pulse_threshold_std": snapshot.pulse_threshold_std,
                     "pulse_window_sec": snapshot.pulse_window_sec,
                     "pulse_polarity": snapshot.pulse_polarity,
+                    "trigger_duration_ms": snapshot.trigger_duration_ms,
+                    "trigger_polarity": snapshot.trigger_polarity,
+                    "trigger_refractory_s": snapshot.trigger_refractory_s,
                     "armed": snapshot.armed,
                     "fs": self.config.sample_rate / self.config.visual_downsample,
                     "sample_rate_hz": self.config.sample_rate,
@@ -4386,10 +4540,6 @@ class MockDaq(BaseDaq):
         self.overload_ms = overload_ms
         self.replay_index = 0
         self.mock_sample_index = 0
-        self._source_epoch: Optional[float] = None
-        self._observed_acquiring = self.state.snapshot().acquiring
-        self._ao_stop = threading.Event()
-        self._ao_thread: Optional[threading.Thread] = None
         self.scheduler = SimulatedAoScheduler(
             self.config, self.state, self.core.recorder, self.core.commit_actuator_event,
             self.core.record_ao_outcome, pulse_outcome=self.core.enqueue_ao_outcome,
@@ -4403,52 +4553,16 @@ class MockDaq(BaseDaq):
     def run(self) -> None:
         LOG.info("Mock replay acquisition started: %s", self.config.mock_replay)
         period_s = self.config.chunk_size / self.config.sample_rate
-        self._source_epoch = time.perf_counter()
-        self._ao_stop.clear()
-        self._ao_thread = threading.Thread(target=self._run_ao_clock, args=(period_s,),
-                                           name="mock-ao-clock", daemon=True)
-        self._ao_thread.start()
+        next_deadline = time.perf_counter()
         try:
             while self.state.snapshot().running:
                 snapshot = self.state.snapshot()
-                if snapshot.acquiring and not self._observed_acquiring:
-                    # A deliberate pause drops acquisition samples while the
-                    # shared hardware timeline continues. Resume at the current
-                    # AO sample frontier and record the resulting source gap.
-                    self.replay_index = min(
-                        max(self.replay_index, self.scheduler.generated_sample_count),
-                        self.replay.sample_count,
-                    )
-                    self.mock_sample_index = self.replay_index
-                    self._source_epoch = time.perf_counter() - (
-                        self.replay_index / self.config.sample_rate)
-                self._observed_acquiring = snapshot.acquiring
                 if not snapshot.acquiring:
-                    source_index = self.replay_index
-                    self.core.process(
-                        np.full((2, self.config.chunk_size), np.nan), sample_index=source_index,
-                        ao_target_sample_index=source_index + self.config.ao_lead_samples,
-                        input_is_electrode_mV=True,
-                    )
-                    target = math.ceil(self.scheduler.generated_sample_count / self.config.chunk_size)
-                    target += self.config.ao_lead_chunks
-                    zeros = np.zeros((1, self.config.chunk_size), dtype=np.float64)
-                    if not self.scheduler.submit(target, zeros, snapshot.generation):
-                        self.core.record_ao_outcome(snapshot.generation, False, "late or stale paused mock block")
-                    time.sleep(0.05)
+                    time.sleep(min(0.05, period_s))
+                    next_deadline = time.perf_counter()
                     continue
-
-                if self.replay_index >= self.replay.sample_count:
-                    self.state.set_armed(False)
-                    self.state.set_acquiring(False)
-                    continue
-                source_index = self.replay_index
-                assert self._source_epoch is not None
-                source_available_at = self._source_epoch + (
-                    source_index + self.config.chunk_size) / self.config.sample_rate
-                remaining = source_available_at - time.perf_counter()
-                if remaining > 0:
-                    time.sleep(remaining)
+                next_deadline += period_s
+                source_index = self.mock_sample_index
                 block_started = time.perf_counter_ns()
                 electrode_mv, raw_v, valid_count = self._next_input()
                 if self.overload_ms:
@@ -4457,8 +4571,8 @@ class MockDaq(BaseDaq):
                     electrode_mv, sample_index=source_index,
                     ao_target_sample_index=source_index + self.config.ao_lead_samples,
                     input_is_electrode_mV=True, raw_ai_V=raw_v,
-                    input_roles=self.replay.channel_roles, input_labels=self.replay.channel_labels,
-                    input_ctx_index=self.replay.ctx_index,
+                    input_roles=tuple("Cortex" if i == snapshot.ctx_index else "CA3" for i in range(2)),
+                    input_labels=snapshot.electrode_labels, input_ctx_index=snapshot.ctx_index,
                 )
                 if self.state.snapshot().mode != "closed-loop":
                     safe = np.zeros_like(safe)
@@ -4469,6 +4583,8 @@ class MockDaq(BaseDaq):
                                              self.core.last_admitted_pulse_plans):
                     self.core.record_ao_outcome(command_generation, False,
                                                 "late or stale simulated command rejected")
+                generated = self.scheduler.advance()
+                self.last_command = generated.waveform_v.reshape(1, -1)
                 block_ms = (time.perf_counter_ns() - block_started) / 1e6
                 self.mock_sample_index = source_index + valid_count
                 self.telemetry.update_block(
@@ -4476,48 +4592,22 @@ class MockDaq(BaseDaq):
                     block_ms=block_ms, deadline_ms=period_s * 1_000,
                     logger_backlog=self.core.recorder.backlog,
                 )
+                remaining = next_deadline - time.perf_counter()
+                if remaining > 0:
+                    time.sleep(remaining)
+                else:
+                    next_deadline = time.perf_counter()
         finally:
-            self._ao_stop.set()
-            if self._ao_thread is not None:
-                self._ao_thread.join(3.0)
-                if self._ao_thread.is_alive():
-                    message = "mock AO clock did not stop within 3 seconds; waiting before final outcome drain"
-                    LOG.critical(message)
-                    self.state.fault(message)
-                    self._ao_thread.join()
-            self._ao_thread = None
             self.request_safe_zero()
 
-    def _run_ao_clock(self, period_s: float) -> None:
-        last = time.perf_counter()
-        while not self._ao_stop.is_set() and self.state.snapshot().running:
-            now = time.perf_counter()
-            try:
-                generated = self.scheduler.advance_elapsed(now - last)
-            except Exception as exc:
-                self.state.fault(f"simulated AO clock failure: {type(exc).__name__}: {exc}")
-                return
-            last = now
-            if generated:
-                self.last_command = generated[-1].waveform_v.reshape(1, -1)
-                self.mock_sample_index = max(self.mock_sample_index, self.scheduler.generated_sample_count)
-            self._ao_stop.wait(min(0.001, period_s / 8))
-
     def _next_input(self) -> np.ndarray:
-        if self.replay_index >= self.replay.sample_count:
-            self.state.set_armed(False)
-            self.state.set_acquiring(False)
-            return (np.full((2, self.config.chunk_size), np.nan),
-                    np.full((2, self.config.chunk_size), np.nan), 0)
-        stop = min(self.replay.sample_count, self.replay_index + self.config.chunk_size)
-        count = stop - self.replay_index
-        mv = np.full((2, self.config.chunk_size), np.nan, dtype=np.float64)
-        mv[:, :count] = self.replay.electrode_mV[:, self.replay_index:stop]
+        indices = (np.arange(self.config.chunk_size) + self.replay_index) % self.replay.sample_count
+        self.replay_index = int((self.replay_index + self.config.chunk_size) % self.replay.sample_count)
+        mv = np.asarray(self.replay.electrode_mV[:, indices], dtype=np.float64).copy()
         raw = np.full_like(mv, np.nan)
         if self.replay.raw_V is not None:
-            raw[:, :count] = self.replay.raw_V[:, self.replay_index:stop]
-        self.replay_index = stop
-        return mv, raw, count
+            raw = np.asarray(self.replay.raw_V[:, indices], dtype=np.float64).copy()
+        return mv, raw, self.config.chunk_size
 
 
 class Watchdog:
@@ -4588,10 +4678,6 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                 elif name == "set_controller":
                     controller = str(command.get("controller", ""))
                     state.set_controller(controller)
-                    if controller in {"rule", "pid"} and state.snapshot().stim_mode != "threshold_pulse":
-                        pulse_limit = pulse_amplitude_limit_v(config.safety, config.sample_rate)
-                        state.set_stim("threshold_pulse", min(state.snapshot().stim_gain, pulse_limit),
-                                       max_gain=pulse_limit)
                 elif name == "set_controller_settings":
                     controller = state.snapshot().controller
                     supplied = command.get("settings")
@@ -4608,6 +4694,13 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                             or stim_mode == "threshold_pulse"):
                         max_gain = pulse_amplitude_limit_v(config.safety, config.sample_rate)
                     state.set_stim(stim_mode, gain, max_gain=max_gain)
+                elif name == "set_output_settings":
+                    state.set_output_settings(
+                        amplitude_v=float(command.get("amplitude_v")),
+                        duration_ms=float(command.get("duration_ms")),
+                        polarity=str(command.get("polarity", "")),
+                        refractory_s=float(command.get("refractory_s")),
+                    )
                 elif name == "set_armed":
                     if (bool(command.get("armed", False))
                             and (state.snapshot().controller in {"rule", "pid"}
@@ -4636,9 +4729,11 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     shutdown.set()
                 else:
                     raise ValueError(f"unknown command: {name}")
-                response = {"type": "command_result", "command": name, "ok": True, **response_extra}
+                response = {"type": "command_result", "command": name, "ok": True,
+                            **state_message(state.snapshot()), **response_extra}
             except Exception as exc:
-                response = {"type": "command_result", "command": locals().get("name", "unknown"), "ok": False, "error": str(exc)}
+                response = {"type": "command_result", "command": locals().get("name", "unknown"),
+                            "ok": False, "error": str(exc), **state_message(state.snapshot())}
                 LOG.warning("Rejected UI command: %s", exc)
             await websocket.send(json.dumps(json_safe(response), allow_nan=False))
 
@@ -4696,8 +4791,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pulse-threshold-std", type=float, default=DEFAULT_PULSE_THRESHOLD_STD)
     parser.add_argument("--pulse-window-sec", type=float, default=DEFAULT_PULSE_WINDOW_SEC)
     parser.add_argument("--pulse-polarity", choices=("absolute", "positive", "negative"), default="absolute")
+    parser.add_argument("--trigger-duration-ms", type=float, default=5.0)
+    parser.add_argument("--trigger-polarity", choices=("active_high", "active_low"), default="active_high")
+    parser.add_argument("--trigger-refractory-s", type=float, default=0.5)
     parser.add_argument("--model-artifact", type=Path, default=ESN_ARTIFACT)
-    parser.add_argument("--controller", choices=("esn", "rule", "pid"), default="esn")
+    parser.add_argument("--controller", choices=("none", "rule", "pid", "esn"), default="none")
     parser.add_argument("--controller-config", type=Path, help="JSON settings for the selected rule or PID controller")
     parser.add_argument("--esn-backend", choices=("auto", "numpy", "numba"), default="auto")
     parser.add_argument("--max-command-v", type=float)
@@ -4851,6 +4949,9 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         pulse_threshold_std=args.pulse_threshold_std,
         pulse_window_sec=args.pulse_window_sec,
         pulse_polarity=args.pulse_polarity,
+        trigger_duration_ms=args.trigger_duration_ms,
+        trigger_polarity=args.trigger_polarity,
+        trigger_refractory_s=args.trigger_refractory_s,
         esn_backend=args.esn_backend,
         model_artifact=args.model_artifact.resolve(),
         controller=args.controller,
@@ -4913,16 +5014,19 @@ async def main() -> int:
         pulse_window_sec=config.pulse_window_sec,
         pulse_polarity=config.pulse_polarity,
         controller=config.controller,
-        controller_ready={"esn": esn.ready, "rule": True, "pid": True},
+        controller_ready={"none": True, "esn": esn.ready, "rule": True, "pid": True},
         controller_settings=config.controller_settings,
         pulse_max_amplitude_v=pulse_amplitude_limit_v(config.safety, config.sample_rate),
-        input_mapping_locked=replay_mode,
+        input_mapping_locked=False,
+        trigger_duration_ms=config.trigger_duration_ms,
+        trigger_polarity=config.trigger_polarity,
+        trigger_refractory_s=config.trigger_refractory_s,
     )
     telemetry = Telemetry()
     hub = UiHub(config.ui_queue_packets)
     initial = state.snapshot()
     hub.publish(json.dumps(json_safe({
-        "ai": [[], []], "ao": [[]], "passthrough_preview": [[]],
+        "ai": [[], []], "ao": [[]], "trigger_preview": [[]],
         "pulse_threshold_preview": [[]], "sample_indices": [],
         "mode": initial.mode, "is_recording": initial.recording,
         "controller": initial.controller, "controller_ready": initial.controller_ready,
@@ -4939,6 +5043,9 @@ async def main() -> int:
         "pulse_threshold_std": initial.pulse_threshold_std,
         "pulse_window_sec": initial.pulse_window_sec,
         "pulse_polarity": initial.pulse_polarity, "armed": initial.armed,
+        "trigger_duration_ms": initial.trigger_duration_ms,
+        "trigger_polarity": initial.trigger_polarity,
+        "trigger_refractory_s": initial.trigger_refractory_s,
         "fault": initial.fault, "esn_ready": initial.esn_ready,
         "channels": list(initial.electrode_labels), "cortex_ai": f"ai{initial.ctx_index}",
         "fs": config.sample_rate / config.visual_downsample,
@@ -4958,7 +5065,7 @@ async def main() -> int:
         "esn_error": esn.error,
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
         "ao_scheduler": "dynamic non-regenerating writer; no fixed refill count or mandatory batch size",
-        "pulse_amplitude_unit": "AO V; independent of ESN passthrough scaling",
+        "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }
     recorder = H5Recorder(config, metadata)
     loop = asyncio.get_running_loop()
@@ -5003,7 +5110,11 @@ async def main() -> int:
     watchdog.start()
 
     if config.open_browser:
-        webbrowser.open((BASE_DIR / "index.html").as_uri())
+        ui_path = BASE_DIR / "index.html"
+        # A versioned file URL prevents browsers from reusing an older inline
+        # script after the GUI changes while keeping the WebSocket endpoint explicit.
+        ui_url = f"{ui_path.as_uri()}?v={ui_path.stat().st_mtime_ns}&wsPort={config.ws_port}"
+        webbrowser.open(ui_url)
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):

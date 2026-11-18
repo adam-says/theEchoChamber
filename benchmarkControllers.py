@@ -2175,7 +2175,7 @@ def _ui_channel_mapping(packet: str | None) -> dict[str, Any] | None:
     if packet is None:
         return None
     message = parse_ui_packet(packet)
-    return {key: message.get(key) for key in ("channels", "cortex_ai")}
+    return {"channels": message.get("channels")}
 
 
 def write_results(metrics: list[RunMetrics], environments: list[dict[str, Any]], output_dir: Path,

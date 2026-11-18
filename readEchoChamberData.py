@@ -14,7 +14,7 @@ import numpy as np
 
 SUPPORTED_H5_FORMAT_TAGS = {
     "echoChamber_H5_v1", "echoChamber_H5_v2", "echoChamber_H5_v3", "echoChamber_H5_v4",
-    "echoChamber_H5_v5",
+    "echoChamber_H5_v5", "echoChamber_H5_v6",
 }
 
 
@@ -57,7 +57,8 @@ def load_hdf5_recording(data_path: Path) -> Recording:
         format_tag = source.attrs.get("format_tag")
         if format_tag is not None and str(format_tag) not in SUPPORTED_H5_FORMAT_TAGS:
             raise ValueError(f"unsupported Echo Chamber HDF5 format tag: {format_tag}")
-        if str(format_tag) in {"echoChamber_H5_v3", "echoChamber_H5_v4", "echoChamber_H5_v5"}:
+        if str(format_tag) in {"echoChamber_H5_v3", "echoChamber_H5_v4", "echoChamber_H5_v5",
+                               "echoChamber_H5_v6"}:
             return load_hdf5_v3_recording(data_path)
         if "data" not in source or "row_names" not in source:
             raise ValueError(f"HDF5 recording is missing required datasets: {data_path}")
@@ -118,8 +119,10 @@ def load_hdf5_v3_recording(data_path: Path) -> Recording:
                                            for x in calibrated.attrs.get("channel_regions", ())]
             roles, regions = metadata["channel_roles"], metadata["channel_regions"]
             if len(roles) != len(labels) or len(regions) != len(labels):
-                if format_tag == "echoChamber_H5_v5":
-                    raise ValueError("HDF5 v5 electrode_mV must declare channel roles and regions")
+                if format_tag in {"echoChamber_H5_v5", "echoChamber_H5_v6"}:
+                    raise ValueError(
+                        f"HDF5 {'v6' if format_tag.endswith('v6') else 'v5'} electrode_mV "
+                        "must declare channel roles and regions")
                 ctx_index = int(configuration.get("ctx_index", 1))
                 roles = ["Cortex" if i == ctx_index else "CA3" for i in range(len(labels))]
                 regions = ["EC" if roles[i] == "Cortex" and labels[i].casefold() in {"ec", "ctx"}
@@ -266,7 +269,11 @@ def plot_recording(
 
     axes_1d[2].step(plot_time, plot_data[mode_row], where="post", linewidth=0.9)
     axes_1d[2].set_title("Mode", loc="left", fontsize=10, fontweight="bold")
-    if recording.metadata.get("format_tag") in {
+    if recording.metadata.get("format_tag") == "echoChamber_H5_v6":
+        mode_values = [0, 1]
+        mode_labels = ["open", "closed / armed"]
+        axes_1d[2].set_ylim(-0.2, 1.2)
+    elif recording.metadata.get("format_tag") in {
         "echoChamber_H5_v2", "echoChamber_H5_v3", "echoChamber_H5_v4", "echoChamber_H5_v5"
     }:
         mode_values = [0, 1, 2, 3]

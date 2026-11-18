@@ -427,7 +427,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
             self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("CA3", "EC"))
             self.assertEqual(environment["config"]["ctx_index"], 1)
             self.assertEqual(environment["ui_channel_mapping"],
-                             {"channels": ["CA3", "EC"], "cortex_ai": "ai1"})
+                             {"channels": ["CA3", "EC"]})
             with h5py.File(environment["recording_file"], "r") as recorded:
                 channel_data = recorded["signals/electrode_mV"]
                 self.assertEqual([x.decode() if isinstance(x, bytes) else str(x)
@@ -464,7 +464,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
         self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("EC", "CA3"))
         self.assertEqual(environment["config"]["ctx_index"], 0)
         self.assertEqual(environment["ui_channel_mapping"],
-                         {"channels": ["EC", "CA3"], "cortex_ai": "ai0"})
+                         {"channels": ["EC", "CA3"]})
 
     def test_short_benchmark_uses_recorder_ui_and_shared_ao_scheduler(self) -> None:
         trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"

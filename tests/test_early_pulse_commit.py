@@ -59,7 +59,9 @@ def _make_core_and_scheduler(*, fault_on_first_partial_commit: bool = False):
         pulse_threshold_std=3.0, pulse_window_sec=10.0,
         controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
     )
-    state.set_stim("threshold_pulse", 0.5)
+    # A rectangular trigger must respect the configured 2,000 V/s edge limit
+    # at 20 kHz (0.1 V per sample).
+    state.set_stim("threshold_pulse", 0.1)
     state.set_mode("closed-loop")
     state.acknowledge_drain(state.snapshot().generation)
     state.update_controller_calibration("rule", True)
@@ -141,7 +143,7 @@ def _advance_sources_through_early_commit(config, core, scheduler):
 
 
 def _reference_after_contiguous_tail(config, plan):
-    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate, digital_trigger=True)
     for _ in range(8):
         reference.process(np.zeros(config.chunk_size))
     first = np.zeros(config.chunk_size)
@@ -154,7 +156,7 @@ def _reference_after_contiguous_tail(config, plan):
 
 
 def _reference_after_first_segment(config, plan):
-    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate, digital_trigger=True)
     for _ in range(8):
         reference.process(np.zeros(config.chunk_size))
     first = np.zeros(config.chunk_size)
@@ -214,7 +216,7 @@ def test_actual_core_preserves_source_tail_after_early_target_commit():
     expected_first_raw[80:] = plan.waveform_v[:20]
     expected_tail_raw = np.zeros(config.chunk_size)
     expected_tail_raw[:80] = plan.waveform_v[20:]
-    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+    reference = app.StimulusSafetyAdapter(config.safety, config.sample_rate, digital_trigger=True)
     for _ in range(8):
         reference.process(np.zeros(config.chunk_size))
     expected_first_safe, first_reason = reference.process(expected_first_raw)

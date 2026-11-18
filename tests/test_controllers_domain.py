@@ -466,20 +466,16 @@ def test_actuator_rejects_invalid_waveform_configuration(kwargs):
         PulseActuator(**kwargs)
 
 
-def test_actuator_analog_requires_both_arm_gates_and_explicit_commit_tail():
+def test_actuator_requires_both_arm_gates_and_explicit_commit_tail():
     fs = 1000
     valid = np.ones(20, bool)
     actuator = PulseActuator(pulse_duration_ms=10, refractory_s=.005)
-    analog = ControllerAction(kind="analog", analog_v=np.ones(20))
-    assert not np.any(actuator.process(analog, first_sample_index=0, sample_count=20,
+    event = ControllerAction(kind="pulse_events", pulse_sample_indices=(15,))
+    assert not np.any(actuator.process(event, first_sample_index=0, sample_count=20,
         sample_rate_hz=fs, armed=True, validity_mask=valid, generation=1).waveform_v)
     actuator.arm()
-    assert not np.any(actuator.process(analog, first_sample_index=0, sample_count=20,
+    assert not np.any(actuator.process(event, first_sample_index=0, sample_count=20,
         sample_rate_hz=fs, armed=False, validity_mask=valid, generation=1).waveform_v)
-    np.testing.assert_array_equal(actuator.process(analog, first_sample_index=0, sample_count=20,
-        sample_rate_hz=fs, armed=True, validity_mask=valid, generation=1).waveform_v, 1)
-
-    event = ControllerAction(kind="pulse_events", pulse_sample_indices=(15,))
     first = actuator.process(event, first_sample_index=0, sample_count=20, sample_rate_hz=fs,
         armed=True, validity_mask=valid, amplitude_v=.5, generation=1, scheduler_lead_samples=100)
     assert first.pulse_events[0].target_onset_sample_index == 115
@@ -488,7 +484,7 @@ def test_actuator_analog_requires_both_arm_gates_and_explicit_commit_tail():
     assert actuator.cancel_uncommitted() == ()
     tail = actuator.process(ControllerAction(), first_sample_index=20, sample_count=20,
         sample_rate_hz=fs, armed=False, validity_mask=valid, generation=2)
-    full_wave = .5 * np.sin(2*np.pi*100*np.arange(10)/fs)
+    full_wave = np.full(10, .5)
     timeline = np.r_[first.waveform_v, tail.waveform_v]
     np.testing.assert_allclose(timeline[15:25], full_wave, atol=1e-14)
     assert tail.pulse_events[0].pulse_id == pid
@@ -607,7 +603,8 @@ def test_esn_threshold_routes_through_shared_pulse_renderer_and_parity_is_preser
     detailed = bridge.detailed_diagnostics()
     np.testing.assert_array_equal(detailed.model_output[0], spike)
 
-    # Passthrough explicitly returns the legacy bridge conversion unchanged; off returns no action.
+    # The bridge compatibility path remains unchanged, although the application
+    # no longer exposes passthrough as a selectable output mode.
     controller.configure(stim_mode="passthrough", stim_gain=1)
     passed = controller.step(esn_input(spike, 1100))
     assert passed.action.kind == "analog"

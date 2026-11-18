@@ -166,13 +166,13 @@ class FirstFaultContextTests(unittest.TestCase):
 
     def test_fault_snapshot_does_not_wait_for_an_inflight_real_core_call(self) -> None:
         app = benchmark.app
-        config = app.AppConfig(controller="rule", processing_block_ms=5.0,
-                               ao_target_lead_ms=100.0)
-        config.validate()
         entered_ui = threading.Event()
         release_ui = threading.Event()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            config = app.AppConfig(controller="rule", processing_block_ms=5.0,
+                                   ao_target_lead_ms=100.0, record_dir=root / "recordings")
+            config.validate()
             harness = benchmark._Harness(
                 config, "first-fault-context", {"configuration": app.serializable_config(config)},
                 progress_path=root / "progress.jsonl", progress_interval_s=60.0,

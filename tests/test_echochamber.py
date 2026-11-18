@@ -14,6 +14,7 @@ import numpy as np
 
 import echoChamber as app
 from readEchoChamberData import load_recording, plot_recording, required_display_rows
+from readEchoChamberData_multipleControllers import load_recording as load_multicontroller_recording
 
 
 class EchoChamberRecorderTests(unittest.TestCase):
@@ -32,11 +33,17 @@ class EchoChamberRecorderTests(unittest.TestCase):
             pulse_fired=np.full((1, count), float(fired)),
             safe_ao=single + 4.0,
             actual_stim=None,
-            armed=mode > 1,
+            armed=mode == 1,
             mode_value=mode,
+            armed_settings_json=json.dumps({
+                "controller": "esn",
+                "controller_settings": {},
+                "pulse_detection": {"threshold_std": 3.0, "baseline_window_s": 10.0},
+                "trigger": {"level_V": 5.0, "duration_ms": 5.0},
+            }),
         )
 
-    def test_compact_v5_layout_scaling_and_sparse_events(self) -> None:
+    def test_compact_v6_layout_scaling_and_sparse_events(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = app.AppConfig(
                 record_dir=Path(directory), processing_block_ms=10.0,
@@ -47,31 +54,32 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 config, {"application": "test", "configuration": app.serializable_config(config)}
             )
             path = recorder.start("compact")
-            recorder.submit(self.make_block(100, config.chunk_size, 1.0, 2.0))
-            recorder.submit(self.make_block(100 + config.chunk_size + 5, config.chunk_size, 2.0, 3.0, True))
+            recorder.submit(self.make_block(100, config.chunk_size, 1.0, 0.0))
+            recorder.submit(self.make_block(100 + config.chunk_size + 5, config.chunk_size, 2.0, 1.0, True))
             recorder.stop_recording()
             recorder.close()
 
             with h5py.File(path, "r") as recording:
-                self.assertEqual(recording.attrs["format_tag"], "echoChamber_H5_v5")
-                self.assertEqual(int(recording.attrs["schema_version"]), 5)
+                self.assertEqual(recording.attrs["format_tag"], "echoChamber_H5_v6")
+                self.assertEqual(int(recording.attrs["schema_version"]), 6)
                 self.assertNotIn("data", recording)
                 ai = recording["signals/ai_raw_V"]
                 self.assertEqual(ai.dtype, np.dtype("float32"))
                 self.assertEqual(ai.compression, "gzip")
                 self.assertTrue(ai.shuffle)
                 self.assertEqual(recording["events/mode_changes"].shape[0], 2)
+                self.assertEqual(recording["events/armed_controller_configs"].shape[0], 1)
                 self.assertEqual(recording["events/pulses"].shape[0], 1)
                 self.assertEqual(recording["events/sample_discontinuities"].shape[0], 1)
                 self.assertEqual(recording["diagnostics/blocks"].shape[0], 2)
                 blocks = recording["diagnostics/blocks"][:]
-                np.testing.assert_array_equal(blocks["armed"], [1, 1])
+                np.testing.assert_array_equal(blocks["armed"], [0, 1])
                 np.testing.assert_array_equal(
                     blocks["ao_target_sample_index"],
                     [100 + config.chunk_size, 100 + 2 * config.chunk_size + 5],
                 )
                 metadata = json.loads(recording.attrs["metadata_json"])
-                self.assertEqual(metadata["format_tag"], "echoChamber_H5_v5")
+                self.assertEqual(metadata["format_tag"], "echoChamber_H5_v6")
 
             loaded = load_recording(path)
             self.assertEqual(
@@ -83,9 +91,13 @@ class EchoChamberRecorderTests(unittest.TestCase):
             np.testing.assert_allclose(loaded.data[2, :config.chunk_size], 50.0)
             np.testing.assert_array_equal(
                 loaded.data[4],
-                np.r_[np.full(config.chunk_size, 2.0), np.full(config.chunk_size, 3.0)],
+                np.r_[np.zeros(config.chunk_size), np.ones(config.chunk_size)],
             )
             self.assertEqual(loaded.data[0, config.chunk_size], 100 + config.chunk_size + 5)
+            multi = load_multicontroller_recording(path)
+            self.assertEqual(len(multi.armed_events), 1)
+            self.assertEqual(multi.armed_events[0].controller_id, "esn")
+            self.assertEqual(multi.armed_events[0].settings["trigger"]["level_V"], 5.0)
 
     def test_v5_controller_rows_distinguish_stimulation_and_feature_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -217,7 +229,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
                            for value in recording["signals/electrode_mV"].attrs["channel_regions"]]
                 self.assertEqual(regions, ["Cortex", "CA3"])
 
-    def test_fixed_replay_mapping_websocket_rejects_before_state_or_h5_change(self) -> None:
+    def test_cortex_mapping_websocket_updates_next_recording(self) -> None:
         class OneCommandSocket:
             def __init__(self, payload):
                 self.payload = payload
@@ -231,24 +243,21 @@ class EchoChamberRecorderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             config = replace(app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0),
-                             electrode_labels=("CA3", "EC"), ctx_index=1,
-                             source_channel_regions=("CA3", "EC"))
+                             electrode_labels=("CA3", "Cortex"), ctx_index=1)
             state = app.RuntimeState(
                 esn_ready=False, start_paused=True, electrode_labels=config.electrode_labels,
                 ctx_index=config.ctx_index, pulse_threshold_std=3.0, pulse_window_sec=10.0,
                 controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
-                input_mapping_locked=True,
+                input_mapping_locked=False,
             )
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
             socket = OneCommandSocket(json.dumps({"command": "set_cortex_channel", "channel": "ai0"}))
             asyncio.run(app.websocket_handler(socket, state, recorder, app.UiHub(1), asyncio.Event(), config))
             result = json.loads(socket.sent[0])
-            self.assertFalse(result["ok"])
-            self.assertIn("fixed by the calibrated mV input source", result["error"])
-            self.assertEqual(state.snapshot().electrode_labels, ("CA3", "EC"))
-            self.assertEqual(state.snapshot().ctx_index, 1)
-            self.assertEqual(recorder.config.electrode_labels, ("CA3", "EC"))
-            self.assertEqual(recorder.metadata["configuration"]["electrode_labels"], ("CA3", "EC"))
+            self.assertTrue(result["ok"])
+            self.assertEqual(state.snapshot().electrode_labels, ("Cortex", "CA3"))
+            self.assertEqual(state.snapshot().ctx_index, 0)
+            self.assertEqual(recorder.config.electrode_labels, ("Cortex", "CA3"))
 
             path = recorder.start("mapping-unchanged")
             recorder.stop_recording()
@@ -258,8 +267,8 @@ class EchoChamberRecorderTests(unittest.TestCase):
                           for value in recording["signals/electrode_mV"].attrs["channel_labels"]]
                 regions = [value.decode() if isinstance(value, bytes) else str(value)
                            for value in recording["signals/electrode_mV"].attrs["channel_regions"]]
-                self.assertEqual(labels, ["CA3", "EC"])
-                self.assertEqual(regions, ["CA3", "EC"])
+                self.assertEqual(labels, ["Cortex", "CA3"])
+                self.assertEqual(regions, ["Cortex", "CA3"])
 
     def test_action_stages_are_sparse_but_keep_pulse_and_drain_lifecycle(self) -> None:
         from controllers import PulseEvent

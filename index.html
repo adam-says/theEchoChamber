@@ -37,14 +37,32 @@
         }
 
         .header {
-            display: flex;
-            justify-content: space-between;
+            display: grid;
+            grid-template-columns:
+                minmax(250px, 0.4fr)
+                minmax(240px, 1.1fr)
+                minmax(250px, 2.4fr)
+                minmax(130px, 0.7fr);
+            grid-template-rows: auto auto;
+            grid-template-areas:
+                "logo transport tabs status"
+                "logo filename tabs stop";
             align-items: center;
+            column-gap: 1.25rem;
+            row-gap: .45rem;
             border-bottom: 1px solid var(--border);
             padding-bottom: 0.5rem;
             margin-bottom: 1rem;
             flex-shrink: 0;
         }
+
+        .transport-controls { grid-area:transport; display:flex; justify-content:left; gap:.5rem; }
+        .transport-button { width:42px; height:34px; padding:0; text-align:center; font-size:18px; line-height:1; }
+        .transport-button.recording { color:#f87171; border-color:rgba(239,68,68,.65); }
+        .header-filename { grid-area:filename; min-width:0; max-width:240px }
+        .header-filename input { width:100%; }
+        .header .status-badge { grid-area:status; text-align:center; align-self:stretch; vertical-align:middle; display:flex; align-items:center; justify-content:center; }
+        .header > .stop-button { grid-area:stop; padding:.5rem .7rem; font-size:11px; text-align:center; }
 
         .brand {
             display: block;
@@ -56,10 +74,14 @@
         }
 
         .brand-logo {
+            grid-area:logo;
             display: block;
             width: auto;
             height: 10dvh;
             object-fit: contain;
+            align-self: center;
+            margin-right: auto;
+            margin-left: auto;
         }
 
 
@@ -272,6 +294,13 @@
             color: #fecaca;
         }
 
+
+        #btn-rec.recording {
+            background: rgba(239, 68, 68, 0.25);
+            border-color: var(--danger);
+            color: #fecaca;
+        }
+
         .fault-panel {
             display: none;
             padding: 0.65rem;
@@ -317,6 +346,17 @@
         .u-wrap {
             padding-top: 0 !important;
         }
+
+        .tab-bar { grid-area:tabs; display:flex; gap:.5rem; align-self:stretch; justify-content:center;align-items:stretch; }
+        .tab-button { width:auto; padding:.55rem 1rem; }
+        .tab-button.active { border-color:var(--accent); color:#fff; background:rgba(59,130,246,.18); }
+        .tab-page { display:none; flex:1; min-height:0; }
+        .tab-page.active { display:flex; }
+        .advanced-panel { width:min(720px,100%); margin:0 auto; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:1rem; overflow:auto; }
+        .settings-card { border:1px solid var(--border); border-radius:6px; padding:1rem; margin-bottom:1rem; }
+        .calibration-info { font-size:14px; color:#cbd5e1; line-height:1.45; font-weight:600; }
+        .controller-status { font-size:13px; color:#cbd5e1; line-height:1.4; font-weight:600; }
+        .arm-status { font-size:12px; color:#fbbf24; line-height:1.4; }
     </style>
 </head>
 
@@ -324,37 +364,51 @@
 
     <div class="header">
         <img class="brand-logo" src="assets/echoChamberLogo.png" alt="The Echo Chamber">
+        <div class="transport-controls">
+            <button id="btn-acq" class="transport-button" onclick="toggleAcquisition()" title="Start acquisition" aria-label="Start acquisition">▶</button>
+            <button id="btn-rec" class="transport-button" onclick="toggleRecording()" title="Start recording" aria-label="Start recording">●</button>
+        </div>
+        <div class="header-filename">
+            <input id="recording-filename" type="text" maxlength="80"
+                   autocomplete="off" spellcheck="false" placeholder="Optional filename">
+            <div class="filename-hint">Saved as YYYYMMDD_HHMMSS_NAME.h5</div>
+        </div>
+        <div class="tab-bar">
+            <button id="tab-main-button" class="tab-button active" onclick="showTab('main')">Main interface</button>
+            <button id="tab-advanced-button" class="tab-button" onclick="showTab('advanced')">Advanced settings</button>
+        </div>
         <span id="status" class="status-badge disconnected">Disconnected</span>
+        <button id="btn-stop-app" class="stop-button" onclick="stopApplication()">Stop Application</button>
     </div>
 
-    <div class="dashboard">
+    <div id="tab-main" class="dashboard tab-page active">
         <div class="controls">
-            <div class="controls-group">
-                <label>Acquisition</label>
-                <button id="btn-acq" onclick="toggleAcquisition()">Start Acquisition</button>
-                <div id="fault-panel" class="fault-panel"></div>
-            </div>
+            <div id="fault-panel" class="fault-panel"></div>
 
             <div class="controls-group">
-                <label>Recording</label>
-                <input id="recording-filename" type="text" maxlength="80"
-                       autocomplete="off" spellcheck="false" placeholder="Optional filename">
-                <div class="filename-hint">Saved as YYYYMMDD_HHMMSS_NAME.h5</div>
-                <button id="btn-rec" onclick="toggleRecording()">Start Recording</button>
+                <label for="cortex-channel">Cortex electrode</label>
+                <select id="cortex-channel" onchange="setCortexChannel()">
+                    <option value="ai0">AI0</option>
+                    <option value="ai1" selected>AI1</option>
+                </select>
+                <div class="filename-hint">Assign the Cortex signal for this experiment; the other input is treated as CA3.</div>
             </div>
 
             <div class="controls-group">
                 <label>Experiment Mode</label>
-                <button id="btn-ctrl" class="active mode-ctrl" onclick="setMode('control')">Control</button>
+                <button id="btn-ctrl" class="active mode-ctrl" onclick="setMode('control')">Open-loop</button>
                 <button id="btn-loop" onclick="setMode('closed-loop')">Closed-Loop</button>
+            </div>
+
+            <div id="closed-loop-controller-section" class="controls-group" style="display:none">
                 <label for="controller-select">Controller</label>
                 <select id="controller-select" onchange="setController()">
-                    <option value="esn">Reference ESN</option>
-                    <option value="rule">Rule (CA3 envelope)</option>
+                    <option value="none">No controller</option>
+                    <option value="rule">Rule-based</option>
                     <option value="pid">PID (CA3 envelope)</option>
+                    <option value="esn">ESN</option>
                 </select>
-                <div id="controller-status" class="filename-hint">ESN begins unarmed.</div>
-                <div id="feature-diagnostics" class="filename-hint" aria-live="polite"></div>
+                <div id="controller-status" class="controller-status">No controller selected.</div>
                 <div id="rule-settings" style="display:none">
                     <label>Rule envelope thresholds (SD)</label>
                     <div class="numeric-fields">
@@ -389,6 +443,15 @@
                         </div>
                     </div>
                 </div>
+                <div id="esn-settings" style="display:none">
+                    <label>ESN pulse detection</label>
+                    <div class="numeric-fields">
+                        <div class="numeric-field"><label for="pulse-threshold">Threshold (SD)</label><input id="pulse-threshold" type="number" min="0.1" max="20" step="0.1" value="3.0"></div>
+                        <div class="numeric-field"><label for="pulse-window">Baseline (s)</label><input id="pulse-window" type="number" min="1" max="120" step="1" value="10"></div>
+                    </div>
+                    <label for="pulse-polarity">Detection polarity</label>
+                    <select id="pulse-polarity"><option value="absolute">Absolute (±)</option><option value="positive">Positive</option><option value="negative">Negative</option></select>
+                </div>
                 <div id="band-settings" style="display:none">
                     <label>CA3 filter band (Hz)</label>
                     <div style="display:flex; gap:.4rem;">
@@ -396,62 +459,23 @@
                         <input id="band-high" type="number" min="2" max="10000" value="250" aria-label="Band high Hz">
                     </div>
                 </div>
-                <button id="apply-controller-settings" style="display:none" onclick="applyControllerSettings()">Apply Controller Settings</button>
+                <button id="apply-controller-settings" style="display:none" onclick="applyControllerSettings()">Apply controller settings</button>
             </div>
-
-            <div class="controls-group">
-                <label>Cortex input</label>
-                <select id="cortex-channel" onchange="setCortexChannel()">
-                    <option value="ai0">AI0</option>
-                    <option value="ai1" selected>AI1</option>
-                </select>
-            </div>
-
-            <div class="controls-group">
-                <label>Stimulation (Closed-Loop)</label>
-                <select id="stim-mode" onchange="setStim()">
-                    <option value="off">Off</option>
-                    <option value="passthrough">ESN Passthrough</option>
-                    <option value="threshold_pulse">ESN Threshold Pulse</option>
-                </select>
-                <div id="stim-gain-description" style="font-size: 11px; color: #64748b; margin-top: 0.4rem;">ESN passthrough gain</div>
-                <div style="display:flex; gap: 0.5rem; align-items:center;">
-                    <input id="stim-gain" type="range" min="0" max="10" step="0.001" value="0" oninput="setStim(true)" onchange="setStim(false)" />
-                    <div style="width: 64px; text-align:right; font-size: 12px;" id="stim-gain-label">×0.000</div>
-                </div>
-                <div id="esn-pulse-settings">
-                <div id="esn-noise-settings">
-                <div style="font-size: 11px; color: #64748b; margin-top: 0.4rem;">Noise threshold for pulse generation</div>
-                <div style="display:flex; gap: 0.5rem; align-items:center;">
-                    <input id="pulse-threshold" type="range" min="0.1" max="10" step="0.1" value="3.0" oninput="setPulseThreshold()" />
-                    <div style="width: 64px; text-align:right; font-size: 12px;" id="pulse-threshold-label">3.0 SD</div>
-                </div>
-                <div style="font-size: 11px; color: #64748b; margin-top: 0.4rem;">Noise calculation window</div>
-                <div style="display:flex; gap: 0.5rem; align-items:center;">
-                    <input id="pulse-window" type="range" min="1" max="60" step="1" value="10" oninput="setPulseWindow()" />
-                    <div style="width: 64px; text-align:right; font-size: 12px;" id="pulse-window-label">10 s</div>
-                </div>
-                <div style="font-size: 11px; color: #64748b; margin-top: 0.4rem;">Pulse polarity</div>
-                <select id="pulse-polarity" onchange="setPulsePolarity()">
-                    <option value="absolute" selected>Absolute (±)</option>
-                    <option value="positive">Positive</option>
-                    <option value="negative">Negative</option>
-                </select>
-                </div>
-                </div>
+            <div id="closed-loop-output-section" class="controls-group" style="display:none">
+                <label>Physical output</label>
                 <button id="btn-arm" onclick="toggleArmed()">Arm Output</button>
-                <div class="filename-hint">Closed-loop computation does not energize AO until output is armed.</div>
+                <div id="arm-status" class="arm-status"></div>
+                <div class="filename-hint">Closed-loop always starts as preview only. AO remains at idle until armed.</div>
             </div>
 
             
             <div style="font-size: 11px; color: #64748b; line-height: 1.5;" id="fs-info">
                 Waiting for stream info...
             </div>
-            <div style="font-size: 11px; color: #64748b; line-height: 1.5;" id="calibration-info">
+            <div class="calibration-info" id="calibration-info">
                 Waiting for calibration profile...
             </div>
 
-            <button id="btn-stop-app" class="stop-button" onclick="stopApplication()">Stop Application</button>
         </div>
 
         <div class="chartsarea">
@@ -459,6 +483,23 @@
             <div id="chart-ai1" class="chart-box"></div>
             <div id="chart-activity" class="chart-box"></div>
             <div id="chart-ao0" class="chart-box"></div>
+        </div>
+    </div>
+
+    <div id="tab-advanced" class="tab-page">
+        <div class="advanced-panel">
+            <div class="settings-card">
+                <h3>Stimulus isolator trigger</h3>
+                <div class="numeric-fields">
+                    <div class="numeric-field"><label for="trigger-amplitude">Active level (V)</label><input id="trigger-amplitude" type="number" min="0" step="0.05" value="0"></div>
+                    <div class="numeric-field"><label for="trigger-duration">Duration (ms)</label><input id="trigger-duration" type="number" min="0.05" step="0.05" value="5"></div>
+                    <div class="numeric-field"><label for="trigger-refractory">Minimum interval (s)</label><input id="trigger-refractory" type="number" min="0" step="0.05" value="0.5"></div>
+                    <div class="numeric-field"><label for="trigger-polarity">Polarity</label><select id="trigger-polarity"><option value="active_high">Active high</option><option value="active_low">Active low</option></select></div>
+                </div>
+                <button id="apply-output-settings" onclick="applyOutputSettings()">Apply trigger settings</button>
+                <div class="filename-hint">Verify these command-level settings against the stimulus isolator manual and on an oscilloscope.</div>
+            </div>
+            <div id="advanced-hardware-summary" class="settings-card">Hardware configuration will expand here for additional DAQ backends.</div>
         </div>
     </div>
 
@@ -501,17 +542,18 @@
         }
         uplotActivity = new uPlot(makeActivityOpts(), [[], [], [], []], document.getElementById("chart-activity"));
         function makeAoOpts() {
-            const opts = makeOpts("AO command (AO0, V; source time)", "#ef4444");
+            const opts = makeOpts("Trigger preview and physical AO (AO0; source time)", "#ef4444");
             opts.series = [
                 {},
-                { label: "Passthrough preview", stroke: "rgba(148, 163, 184, 0.8)", width: 1 },
-                { label: "Pulse threshold", stroke: "rgba(203, 213, 225, 0.9)", width: 1, dash: [6, 4] },
-                { label: "AO command", stroke: "#ef4444", width: 2 },
+                { label: "Proposed trigger", stroke: "rgba(148, 163, 184, 0.8)", width: 1 },
+                { label: "Physical AO command", stroke: "#ef4444", width: 2 },
             ];
             return opts;
         }
 
-        uplotAo0 = new uPlot(makeAoOpts(), [[], [], [], []], document.getElementById("chart-ao0"));
+        uplotAo0 = new uPlot(makeAoOpts(), [[], [], []], document.getElementById("chart-ao0"));
+        const aoLegend = uplotAo0.root.querySelector('.u-legend');
+        if (aoLegend) aoLegend.style.display = 'block';
 
         function resizeCharts() {
             let boxes = [
@@ -557,15 +599,17 @@
         let isRecording = false;
         let currentMode = 'control';
         let stimMode = 'off';
-        let controllerId = 'esn';
+        let controllerId = 'none';
         let controllerReady = false;
         let controllerCalibrated = false;
         let controllerSettings = {};
-        let syncControllerSettings = true;
-        let observedConfigGeneration = -1;
+        let editableFieldsInitialized = false;
         let controllerDiagnostics = {};
         let stimGain = 0.0;
         let maxPulseAmplitudeV = 1.0;
+        let triggerDurationMs = 5.0;
+        let triggerPolarity = 'active_high';
+        let triggerRefractoryS = 0.5;
         let pulseThresholdStd = 3.0;
         let pulseWindowSec = 10.0;
         let pulsePolarity = 'absolute';
@@ -595,6 +639,7 @@
             ws = new WebSocket(`${protocol}://${host}:${port}`);
 
             ws.onopen = () => {
+                editableFieldsInitialized = false;
                 let badge = document.getElementById("status");
                 badge.textContent = "CONNECTED";
                 badge.className = "status-badge connected";
@@ -622,7 +667,8 @@
                 try {
                     let msg = JSON.parse(e.data);
 
-                    if (msg.type === "command_result") {
+                    const isCommandResult = msg.type === "command_result";
+                    if (isCommandResult) {
                         if (!msg.ok) {
                             console.error("Command rejected:", msg.error);
                             if (msg.command === "start_recording") {
@@ -631,7 +677,6 @@
                             }
                             window.alert(msg.error);
                         }
-                        return;
                     }
 
                     // Sync visually to backend truth
@@ -640,10 +685,6 @@
                     if (msg.mode) currentMode = msg.mode;
                     if (msg.controller) controllerId = msg.controller;
                     if (typeof msg.input_mapping_locked === 'boolean') inputMappingLocked = msg.input_mapping_locked;
-                    if (typeof msg.config_generation === 'number' && msg.config_generation !== observedConfigGeneration) {
-                        observedConfigGeneration = msg.config_generation;
-                        syncControllerSettings = true;
-                    }
                     if (typeof msg.controller_ready === 'boolean') controllerReady = msg.controller_ready;
                     if (typeof msg.controller_calibrated === 'boolean') controllerCalibrated = msg.controller_calibrated;
                     if (typeof msg.transition_pending === 'boolean') transitionPending = msg.transition_pending;
@@ -667,6 +708,9 @@
                     if (typeof msg.max_pulse_amplitude_V === "number") {
                         maxPulseAmplitudeV = msg.max_pulse_amplitude_V;
                     }
+                    if (typeof msg.trigger_duration_ms === "number") triggerDurationMs = msg.trigger_duration_ms;
+                    if (msg.trigger_polarity) triggerPolarity = msg.trigger_polarity;
+                    if (typeof msg.trigger_refractory_s === "number") triggerRefractoryS = msg.trigger_refractory_s;
                     if (typeof msg.pulse_threshold_std === "number") pulseThresholdStd = msg.pulse_threshold_std;
                     if (typeof msg.pulse_window_sec === "number") pulseWindowSec = msg.pulse_window_sec;
                     if (msg.pulse_polarity) pulsePolarity = msg.pulse_polarity;
@@ -678,7 +722,17 @@
                         uplotAi0.root.querySelector('.u-title').textContent = `${msg.channels[0]} (AI0) — ${aiUnit}`;
                         uplotAi1.root.querySelector('.u-title').textContent = `${msg.channels[1]} (AI1) — ${aiUnit}`;
                     }
+                    if (!editableFieldsInitialized) {
+                        initializeEditableFields();
+                        editableFieldsInitialized = true;
+                    } else if (isCommandResult && msg.ok && msg.command === 'set_controller') {
+                        populateControllerFields();
+                    } else if (isCommandResult && !msg.ok && msg.command === 'set_controller') {
+                        document.getElementById('controller-select').value = controllerId;
+                    }
                     updateButtonsVisually();
+
+                    if (isCommandResult) return;
 
                     if (msg.fs) {
                         downsampledFS = msg.fs;
@@ -689,16 +743,14 @@
                             msg.input_source_kind === "replay_electrode_mV"
                             ? "Input is already in electrode mV; NI AI gains are not applied."
                             : `NI raw AI V → electrode mV using gains ${msg.amplifier_gain.join(' / ')}.`;
-                        const outputScaling = msg.controller === "esn" && msg.stim_mode === "passthrough"
-                            ? `ESN passthrough: ${msg.ao_command_gain_v_per_esn_unit} AO V per ESN output unit.`
-                            : "Fixed pulse amplitude is direct AO volts; ESN passthrough scaling is not applied.";
-                        document.getElementById("calibration-info").textContent = `${inputScaling} ${outputScaling}`;
+                        document.getElementById("calibration-info").textContent =
+                            `${inputScaling} AO is a pulse trigger for the configured stimulus isolator.`;
                     }
 
                     let ai0 = (msg.ai || [[], []])[0] || [];
                     let ai1 = (msg.ai || [[], []])[1] || [];
                     let ao0 = (msg.ao || [[]])[0] || [];
-                    let preview = (msg.passthrough_preview || [[]])[0];
+                    let preview = (msg.trigger_preview || [[]])[0];
                     let threshold = (msg.pulse_threshold_preview || [[]])[0];
                     let numPoints = ai0.length;
                     if (!numPoints) return;
@@ -710,16 +762,6 @@
                         const sampleIndex = sampleIds.length === numPoints ? Number(sampleIds[i]) : null;
                         if (sampleIndex !== null && lastDisplaySampleIndex !== null &&
                             sampleIndex <= lastDisplaySampleIndex) continue;
-                        if (sampleIndex !== null && lastDisplaySampleIndex !== null) {
-                            const gapTime = displayGapTimestamp(
-                                lastDisplaySampleIndex, sampleIndex, rawFs, displayStep
-                            );
-                            if (gapTime !== null) {
-                                tArray.push(gapTime);
-                                ai0Array.push(null); ai1Array.push(null); ao0Array.push(null);
-                                previewArray.push(null); thresholdArray.push(null);
-                            }
-                        }
                         const fallback = tArray.length ? (tArray[tArray.length - 1] + 1 / downsampledFS) : 0;
                         tArray.push(sampleIndex !== null ? sampleIndex / rawFs : fallback);
                         ai0Array.push(ai0[i]);
@@ -746,7 +788,7 @@
                     // Plot immediately directly from standard JS arrays
                     uplotAi0.setData([tArray, ai0Array]);
                     uplotAi1.setData([tArray, ai1Array]);
-                    uplotAo0.setData([tArray, previewArray, thresholdArray, ao0Array]);
+                    uplotAo0.setData([tArray, previewArray, ao0Array]);
 
                     if (sampleIds.length) {
                         const diagnostics = msg.controller_diagnostics || {};
@@ -793,67 +835,73 @@
             };
         }
 
+        function populateControllerFields() {
+            if (controllerSettings.band_hz) {
+                document.getElementById('band-low').value = controllerSettings.band_hz[0];
+                document.getElementById('band-high').value = controllerSettings.band_hz[1];
+            }
+            if (controllerId === 'rule') {
+                document.getElementById('rule-lower').value = controllerSettings.lower_z ?? 1.5;
+                document.getElementById('rule-upper').value = controllerSettings.upper_z ?? 3;
+            } else if (controllerId === 'pid') {
+                document.getElementById('pid-kp').value = controllerSettings.kp ?? 0;
+                document.getElementById('pid-ki').value = controllerSettings.ki ?? 0;
+                document.getElementById('pid-kd').value = controllerSettings.kd ?? 0;
+                document.getElementById('pid-target').value = controllerSettings.target_z ?? 0;
+            }
+        }
+
+        function initializeEditableFields() {
+            document.getElementById('controller-select').value = controllerId;
+            document.getElementById('cortex-channel').value = cortexAi;
+            document.getElementById('pulse-threshold').value = pulseThresholdStd;
+            document.getElementById('pulse-window').value = pulseWindowSec;
+            document.getElementById('pulse-polarity').value = pulsePolarity;
+            const triggerAmplitude = document.getElementById('trigger-amplitude');
+            triggerAmplitude.max = maxPulseAmplitudeV;
+            triggerAmplitude.value = stimGain;
+            document.getElementById('trigger-duration').value = triggerDurationMs;
+            document.getElementById('trigger-polarity').value = triggerPolarity;
+            document.getElementById('trigger-refractory').value = triggerRefractoryS;
+            populateControllerFields();
+        }
+
         function updateButtonsVisually() {
             let btnCtrl = document.getElementById('btn-ctrl');
             let btnLoop = document.getElementById('btn-loop');
             let btnRec = document.getElementById('btn-rec');
             let btnAcq = document.getElementById('btn-acq');
             let btnArm = document.getElementById('btn-arm');
-            let stimModeSel = document.getElementById('stim-mode');
-            let stimGainSlider = document.getElementById('stim-gain');
-            let stimGainLabel = document.getElementById('stim-gain-label');
             let pulseThreshold = document.getElementById('pulse-threshold');
-            let pulseThresholdLabel = document.getElementById('pulse-threshold-label');
             let pulseWindow = document.getElementById('pulse-window');
-            let pulseWindowLabel = document.getElementById('pulse-window-label');
             let cortexChannel = document.getElementById('cortex-channel');
             let recordingFilename = document.getElementById('recording-filename');
             let pulsePolaritySelect = document.getElementById('pulse-polarity');
             let faultPanel = document.getElementById('fault-panel');
             let controllerSelect = document.getElementById('controller-select');
             let controllerStatus = document.getElementById('controller-status');
-            let gainDescription = document.getElementById('stim-gain-description');
             let ruleSettings = document.getElementById('rule-settings');
             let pidSettings = document.getElementById('pid-settings');
+            let esnSettings = document.getElementById('esn-settings');
             let bandSettings = document.getElementById('band-settings');
             let applySettings = document.getElementById('apply-controller-settings');
-            let esnPulseSettings = document.getElementById('esn-pulse-settings');
-            let esnNoiseSettings = document.getElementById('esn-noise-settings');
-            let featureDiagnostics = document.getElementById('feature-diagnostics');
-            let passthroughOption = stimModeSel?.querySelector('option[value="passthrough"]');
-            let pulseOption = stimModeSel?.querySelector('option[value="threshold_pulse"]');
+            let armStatus = document.getElementById('arm-status');
+            let controllerSection = document.getElementById('closed-loop-controller-section');
+            let outputSection = document.getElementById('closed-loop-output-section');
 
             btnCtrl.className = currentMode === 'control' ? 'active mode-ctrl' : '';
             btnLoop.className = currentMode === 'closed-loop' ? 'active mode-loop' : '';
+            if (controllerSection) controllerSection.style.display = currentMode === 'closed-loop' ? 'flex' : 'none';
+            if (outputSection) outputSection.style.display = currentMode === 'closed-loop' ? 'flex' : 'none';
 
-            if (stimModeSel) stimModeSel.value = stimMode;
-            if (controllerSelect) controllerSelect.value = controllerId;
             if (ruleSettings) ruleSettings.style.display = controllerId === 'rule' ? 'block' : 'none';
             if (pidSettings) pidSettings.style.display = controllerId === 'pid' ? 'block' : 'none';
-            if (bandSettings) bandSettings.style.display = controllerId === 'esn' ? 'none' : 'block';
-            if (applySettings) applySettings.style.display = controllerId === 'esn' ? 'none' : 'block';
-            if (esnPulseSettings) esnPulseSettings.style.display = controllerId === 'esn' ? 'block' : 'none';
-            if (esnNoiseSettings) esnNoiseSettings.style.display = controllerId === 'esn' ? 'block' : 'none';
-            if (passthroughOption) passthroughOption.hidden = controllerId !== 'esn';
-            if (pulseOption) pulseOption.textContent = controllerId === 'esn' ? 'ESN Threshold Pulse' : 'Fixed pulse';
-            if (syncControllerSettings) {
-                if (controllerSettings.band_hz) {
-                    document.getElementById('band-low').value = controllerSettings.band_hz[0];
-                    document.getElementById('band-high').value = controllerSettings.band_hz[1];
-                }
-                if (controllerId === 'rule') {
-                    document.getElementById('rule-lower').value = controllerSettings.lower_z ?? 1.5;
-                    document.getElementById('rule-upper').value = controllerSettings.upper_z ?? 3;
-                } else if (controllerId === 'pid') {
-                    document.getElementById('pid-kp').value = controllerSettings.kp ?? 0;
-                    document.getElementById('pid-ki').value = controllerSettings.ki ?? 0;
-                    document.getElementById('pid-kd').value = controllerSettings.kd ?? 0;
-                    document.getElementById('pid-target').value = controllerSettings.target_z ?? 0;
-                }
-                syncControllerSettings = false;
-            }
+            if (esnSettings) esnSettings.style.display = controllerId === 'esn' ? 'block' : 'none';
+            if (bandSettings) bandSettings.style.display = ['rule', 'pid'].includes(controllerId) ? 'block' : 'none';
+            if (applySettings) applySettings.style.display = controllerId === 'none' ? 'none' : 'block';
             if (controllerStatus) {
                 controllerStatus.textContent = currentFault ? `Fault · ${currentFault}` :
+                    controllerId === 'none' ? 'No controller · preview and output disabled' :
                     !controllerReady ? `${controllerId.toUpperCase()} unavailable` :
                     transitionPending ? 'Output drain in progress' :
                     isArmed ? 'Output armed' :
@@ -863,64 +911,57 @@
                         ? 'Calibrating baseline · output disabled'
                         : 'Start acquisition and enter closed-loop to calibrate';
             }
-            if (featureDiagnostics) {
-                const diagnostics = controllerDiagnostics || {};
-                if (controllerId === 'rule' || controllerId === 'pid') {
-                    const valid = diagnostics.feature_valid !== false;
-                    const stimulated = Number(diagnostics.stimulated_sample_count || 0);
-                    const invalid = Number(diagnostics.feature_invalid_sample_count || 0);
-                    const guard = Number(diagnostics.feature_recovery_samples || 0);
-                    const remaining = Number(diagnostics.feature_recovery_remaining_samples || 0);
-                    const featureState = diagnostics.reason === 'stimulus_feature_recovery'
-                        ? `Waiting for filter recovery (${remaining}/${guard} samples)`
-                        : valid ? 'Feature valid' : 'Feature unavailable';
-                    featureDiagnostics.textContent = `${featureState} · ${stimulated} stimulated · ${invalid} feature-ineligible. Acquisition gaps are tracked separately.`;
-                } else {
-                    featureDiagnostics.textContent = '';
-                }
-            }
-            const pulseOutput = controllerId === 'rule' || controllerId === 'pid' || stimMode === 'threshold_pulse';
-            if (stimGainSlider) {
-                stimGainSlider.max = pulseOutput ? maxPulseAmplitudeV : 10;
-                stimGainSlider.value = stimGain;
-            }
-            if (gainDescription) gainDescription.textContent = pulseOutput ? 'Pulse amplitude (AO V)' : 'ESN passthrough gain';
-            if (stimGainLabel) stimGainLabel.textContent = pulseOutput ? `${Number(stimGain).toFixed(3)} V` : `×${Number(stimGain).toFixed(3)}`;
-            if (pulseThreshold) pulseThreshold.value = pulseThresholdStd;
-            if (pulseThresholdLabel) pulseThresholdLabel.textContent = `${Number(pulseThresholdStd).toFixed(1)} SD`;
-            if (pulseWindow) pulseWindow.value = pulseWindowSec;
-            if (pulseWindowLabel) pulseWindowLabel.textContent = `${Number(pulseWindowSec).toFixed(0)} s`;
-            if (pulsePolaritySelect) pulsePolaritySelect.value = pulsePolarity;
+            const triggerAmplitude = document.getElementById('trigger-amplitude');
+            const triggerDuration = document.getElementById('trigger-duration');
+            const triggerPolaritySelect = document.getElementById('trigger-polarity');
+            const triggerRefractory = document.getElementById('trigger-refractory');
             if (btnAcq) {
-                btnAcq.textContent = isAcquiring ? 'Stop Acquisition' : 'Start Acquisition';
-                btnAcq.className = isAcquiring ? 'active rec-on' : '';
+                btnAcq.textContent = isAcquiring ? '⏸' : '▶';
+                btnAcq.title = isAcquiring ? 'Pause acquisition' : 'Start acquisition';
+                btnAcq.setAttribute('aria-label', btnAcq.title);
+                btnAcq.className = isAcquiring ? 'transport-button active rec-on' : 'transport-button';
             }
             if (btnArm) {
+                let armReason = '';
+                if (currentFault) armReason = 'Output unavailable while faulted.';
+                else if (controllerId === 'none') armReason = 'Select a controller to preview its output.';
+                else if (!isAcquiring) armReason = 'Start acquisition before arming.';
+                else if (currentMode !== 'closed-loop') armReason = 'Enter closed-loop to preview the controller.';
+                else if (!controllerReady) armReason = 'The selected controller is unavailable.';
+                else if ((controllerId === 'rule' || controllerId === 'pid') && !controllerCalibrated) armReason = 'Waiting for baseline calibration.';
+                else if (transitionPending) armReason = 'Waiting for the output transition to finish.';
+                else if (stimMode === 'off' || stimGain <= 0) armReason = 'Set a non-zero trigger level in Advanced settings.';
                 btnArm.textContent = isArmed ? 'Disarm Output' : 'Arm Output';
                 btnArm.className = isArmed ? 'active arm-on' : '';
-                btnArm.disabled = !isAcquiring || currentMode !== 'closed-loop' || !controllerReady ||
-                    ((controllerId === 'rule' || controllerId === 'pid') && !controllerCalibrated) ||
-                    transitionPending || stimMode === 'off' || stimGain <= 0 || !!currentFault;
+                btnArm.disabled = !isArmed && !!armReason;
+                if (armStatus) armStatus.textContent = isArmed ? 'Physical AO is armed.' : armReason;
             }
             if (faultPanel) {
                 faultPanel.style.display = currentFault ? 'block' : 'none';
                 faultPanel.textContent = currentFault ? `FAULT — ${currentFault}. Output is latched safe; restart after correcting the cause.` : '';
             }
             if (cortexChannel) {
-                cortexChannel.value = cortexAi;
-                cortexChannel.disabled = isRecording || inputMappingLocked;
-                cortexChannel.title = inputMappingLocked
-                    ? 'Channel mapping is fixed by the calibrated mV input source.' : '';
+                cortexChannel.disabled = isRecording;
             }
             if (recordingFilename) recordingFilename.disabled = isRecording;
+            const locked = isArmed;
+            if (controllerSelect) controllerSelect.disabled = locked;
+            document.querySelectorAll('#rule-settings input, #pid-settings input, #esn-settings input, #esn-settings select, #band-settings input').forEach(el => el.disabled = locked);
+            if (applySettings) applySettings.disabled = locked;
+            ['trigger-amplitude','trigger-duration','trigger-polarity','trigger-refractory','apply-output-settings'].forEach(id => {
+                const el = document.getElementById(id); if (el) el.disabled = locked;
+            });
 
             if (isRecording) {
-                btnRec.className = 'active rec-on';
-                btnRec.textContent = 'Stop Recording';
+                btnRec.className = 'transport-button active rec-on recording';
+                btnRec.textContent = '■';
+                btnRec.title = 'Stop recording';
             } else {
-                btnRec.className = '';
-                btnRec.textContent = 'Start Recording';
+                btnRec.className = 'transport-button';
+                btnRec.textContent = '●';
+                btnRec.title = 'Start recording';
             }
+            btnRec.setAttribute('aria-label', btnRec.title);
         }
 
         function setMode(modeText) {
@@ -943,6 +984,13 @@
                 settings = { lower_z: Number(document.getElementById('rule-lower').value), upper_z: Number(document.getElementById('rule-upper').value), band_hz };
             } else if (controllerId === 'pid') {
                 settings = { kp: Number(document.getElementById('pid-kp').value), ki: Number(document.getElementById('pid-ki').value), kd: Number(document.getElementById('pid-kd').value), target_z: Number(document.getElementById('pid-target').value), direction: 1, max_rate_hz: 2, update_ms: 5, derivative_tau_s: .02, band_hz };
+            } else if (controllerId === 'esn') {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ command: 'set_pulse_threshold', pulse_threshold_std: Number(document.getElementById('pulse-threshold').value) }));
+                    ws.send(JSON.stringify({ command: 'set_pulse_window', pulse_window_sec: Number(document.getElementById('pulse-window').value) }));
+                    ws.send(JSON.stringify({ command: 'set_pulse_polarity', pulse_polarity: document.getElementById('pulse-polarity').value }));
+                }
+                return;
             } else return;
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ command: 'set_controller_settings', settings }));
@@ -960,19 +1008,16 @@
             }
         }
 
-        function setStim(isLive = false) {
-            const requestedMode = document.getElementById('stim-mode').value;
-            const requestedGain = parseFloat(document.getElementById('stim-gain').value);
-            const pulseOutput = controllerId === 'rule' || controllerId === 'pid' || requestedMode === 'threshold_pulse';
-            document.getElementById('stim-gain-label').textContent = pulseOutput ? `${requestedGain.toFixed(3)} V` : `×${requestedGain.toFixed(3)}`;
-            const send = () => {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ command: 'set_stim', stim_mode: requestedMode, stim_gain: requestedGain }));
-                }
-            };
-            clearTimeout(stimSendTimer);
-            stimSendTimer = isLive ? setTimeout(send, 100) : null;
-            if (!isLive) send();
+        function applyOutputSettings() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    command: 'set_output_settings',
+                    amplitude_v: Number(document.getElementById('trigger-amplitude').value),
+                    duration_ms: Number(document.getElementById('trigger-duration').value),
+                    polarity: document.getElementById('trigger-polarity').value,
+                    refractory_s: Number(document.getElementById('trigger-refractory').value)
+                }));
+            }
         }
 
         function toggleAcquisition() {
@@ -982,7 +1027,6 @@
         }
 
         function toggleArmed() {
-            if (!isArmed && !window.confirm('Arm the analog output using the selected mode and gain?')) return;
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ command: 'set_armed', armed: !isArmed }));
             }
@@ -1016,6 +1060,14 @@
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ command: 'set_pulse_window', pulse_window_sec: pulseWindowSec }));
             }
+        }
+
+        function showTab(name) {
+            document.getElementById('tab-main').classList.toggle('active', name === 'main');
+            document.getElementById('tab-advanced').classList.toggle('active', name === 'advanced');
+            document.getElementById('tab-main-button').classList.toggle('active', name === 'main');
+            document.getElementById('tab-advanced-button').classList.toggle('active', name === 'advanced');
+            if (name === 'main') setTimeout(resizeCharts, 0);
         }
 
         function stopApplication() {

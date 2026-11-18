@@ -1158,8 +1158,8 @@ def test_rejected_complete_pulse_plan_stages_neither_first_segment_nor_tail():
         processing_block_ms=5.0, ao_target_lead_ms=100.0,
         safety=app.SafetyConfig(
             max_command_v=1.0, max_slew_v_per_s=20_000.0, max_abs_area_v_s=0.0002,
-            area_window_s=1.0, max_active_fraction=1.0, active_threshold_v=2.0,
-            max_consecutive_active_s=1.0,
+            area_window_s=1.0, max_active_fraction=1.0, active_threshold_v=0.1,
+            max_consecutive_active_s=0.001,
         ),
     )
     state = make_state()
@@ -1171,7 +1171,7 @@ def test_rejected_complete_pulse_plan_stages_neither_first_segment_nor_tail():
     core = Core(config, state, app.EsnRuntime(None, config), object(), object(), None,
                 EventTelemetry())
     core.controllers["rule"] = Controller()
-    waveform = np.sin(np.linspace(0.0, np.pi, 100, endpoint=False)) * 0.5
+    waveform = np.full(100, 0.5)
     source_onset = 0
     target_onset = config.ao_lead_samples
     event_value = PulseEvent("unsafe-plan", source_onset, source_onset, target_onset,
@@ -1315,8 +1315,12 @@ def test_uncalibrated_controller_can_compute_but_cannot_arm_until_after_drain():
     state.set_armed(True)
     assert state.snapshot().armed
 
-    # Any complete setting edit disarms and starts a new drain transaction.
+    # Armed output locks controller settings. After an explicit disarm, a
+    # complete edit starts a new drain transaction.
     prepared = app.build_controller("rule", 20_000, {"lower_z": 1.2, "upper_z": 3.2, "band_hz": (100, 250)})
+    with pytest.raises(ValueError, match="disarm output"):
+        state.set_controller_settings("rule", {"lower_z": 1.2, "upper_z": 3.2, "band_hz": (100, 250)}, prepared)
+    state.set_armed(False)
     state.set_controller_settings("rule", {"lower_z": 1.2, "upper_z": 3.2, "band_hz": (100, 250)}, prepared)
     assert state.snapshot().transition_pending
     assert not state.snapshot().armed
@@ -1327,7 +1331,8 @@ def test_uncalibrated_controller_can_compute_but_cannot_arm_until_after_drain():
 def test_threshold_pulse_amplitude_is_limited_for_esn_as_well_as_rule_pid():
     state = app.RuntimeState(esn_ready=True, start_paused=False, electrode_labels=("CA3", "EC"),
         ctx_index=1, pulse_threshold_std=3, pulse_window_sec=10,
-        controller_ready={"esn": True, "rule": True, "pid": True}, pulse_max_amplitude_v=0.25)
+        controller="esn", controller_ready={"none": True, "esn": True, "rule": True, "pid": True},
+        pulse_max_amplitude_v=0.25)
     state.set_mode("closed-loop")
     state.set_stim("threshold_pulse", 0.5, max_gain=10)
     state.acknowledge_drain(state.snapshot().generation)

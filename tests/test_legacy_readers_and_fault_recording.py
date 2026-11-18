@@ -228,7 +228,7 @@ class _NoUiCore(app.ProcessingCore):
         pass
 
 
-def test_mock_daq_latched_fault_stops_source_cursor_and_dummy_frames_do_not_record(
+def test_mock_daq_latched_fault_stops_source_cursor_without_dummy_frames(
     tmp_path: Path,
 ) -> None:
     """Distinct from the Harness test: live-like MockDaq stops source reads."""
@@ -261,7 +261,6 @@ def test_mock_daq_latched_fault_stops_source_cursor_and_dummy_frames_do_not_reco
                       object(), None, app.Telemetry())
     daq = app.MockDaq(config, state, core, core.telemetry)
     acquired_block = threading.Event()
-    paused_display_frame = threading.Event()
     original_process = core.process
 
     def fault_after_first_acquired_block(samples, **kwargs):
@@ -270,16 +269,15 @@ def test_mock_daq_latched_fault_stops_source_cursor_and_dummy_frames_do_not_reco
             if not acquired_block.is_set():
                 acquired_block.set()
                 state.fault("injected runtime fault after first acquired block")
-        elif state.snapshot().fault is not None and not state.snapshot().acquiring:
-            paused_display_frame.set()
         return result
 
     core.process = fault_after_first_acquired_block
     daq_thread = threading.Thread(target=daq.run, name="draft-fault-mock-daq", daemon=True)
     daq_thread.start()
     try:
-        assert paused_display_frame.wait(timeout=5.0)
-        assert acquired_block.is_set()
+        assert acquired_block.wait(timeout=5.0)
+        # Paused/faulted mock mode no longer manufactures display-only input
+        # frames; the last real source block remains the final recorded block.
         faulted = state.snapshot()
         assert faulted.fault == "injected runtime fault after first acquired block"
         assert faulted.acquiring is False

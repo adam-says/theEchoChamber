@@ -7,8 +7,7 @@
 The Echo Chamber is research software for low-latency, closed-loop LFP
 acquisition with an NI USB-6343. The application records CA3 and cortical
 signals and supports interchangeable rule, PID, and Echo State Network (ESN)
-controllers through a shared pulse-output path. The ESN also retains its
-passthrough mode.
+controllers through a shared, pulse-only stimulus-isolator trigger path.
 
 **User-selected biological task (2026-10-30):** regulate the CA3 100–250 Hz
 RMS envelope, smoothed over 10 ms and normalized to the frozen valid baseline,
@@ -219,26 +218,17 @@ Run the bundled whole-slice 4-AP recording without NI hardware:
 python echoChamber.py --mock
 ```
 
-The application starts in control mode, stimulation off, gain zero, and
-unarmed. The sidecar beside the sample makes its AI0=CA3, AI1=Cortex mapping and
-the conflict with its embedded metadata explicit.
+The application starts in open-loop mode with no controller selected and output
+unarmed. Mock replay is paced from the input stream without an independent
+simulated AO clock, so it is intended for workflow and controller-preview tests,
+not as a claim about NI timing. The sidecar beside the sample makes its AI0=CA3,
+AI1=Cortex mapping and the conflict with its embedded metadata explicit.
 
 Use another Echo Chamber recording:
 
 ```powershell
 python echoChamber.py --mock-replay recordings\recording.h5
 ```
-
-Passthrough can exceed the pulse-oriented sustained-output safety rules. It may
-be bypassed only for a disconnected scope or dummy-load test:
-
-```powershell
-python echoChamber.py --mock --dry-test-allow-sustained-ao
-```
-
-The same explicit flag is allowed for NI bench testing but emits a prominent
-warning. Use it only with a scope or dummy load because it bypasses charge,
-duty-cycle, and continuous-output trips.
 
 ## Real-hardware testing
 
@@ -266,10 +256,29 @@ python echoChamber.py `
 The explicit arm step, software limits, and warnings do not replace electrical
 isolation, current/charge protection, an emergency stop, or bench observation.
 
+## Main and advanced interfaces
+
+The main interface follows the experiment workflow: optionally name and start a
+recording, enter closed-loop preview, select a controller, then explicitly arm
+physical AO. Recording is independent and remains available while output is
+armed. Controller selection and controller/trigger settings are locked while
+armed; returning to open-loop automatically disarms output.
+
+The main interface also contains the experiment-specific Cortex assignment
+(AI0 or AI1); the other input is treated as CA3. The Advanced settings tab
+contains the stimulus-isolator trigger level, duration, polarity, and minimum
+interval. These command-level values must be checked against the isolator manual
+and verified on an oscilloscope before an electrode is connected. The tab is
+also the intended home for future DAQ-specific profiles and channel connections.
+
 ## Select and validate a controller
 
-The application supports the ESN, rule, and PID controllers. The ESN remains
-the default. Select a controller from the browser UI or with `--controller`.
+The application orders controllers by complexity: No controller, Rule-based,
+PID, and ESN. No controller is the safe default. Selecting a controller computes
+and displays its proposed trigger timing, but physical AO remains idle until the
+operator arms it. All controllers produce pulses; analog ESN passthrough is not
+part of this branch. Select a controller from the browser UI or with
+`--controller`.
 The rule and PID controllers use the causal CA3 envelope from 100 to 250 Hz.
 The envelope smooths squared values over 10 ms. Rule and PID each need one
 second of settling and ten valid unstimulated seconds before they are ready.
@@ -392,11 +401,15 @@ Plot a recording:
 python readEchoChamberData.py recordings\recording.h5
 python readEchoChamberData.py recordings\recording.h5 `
   --start 10 --duration 30 --save echo-plot.png --no-show
+python readEchoChamberData_multipleControllers.py recordings\recording.h5 `
+  --start 10 --duration 30 --save controller-plot.png --no-show
 ```
 
-HDF5 v5 stores compressed `float32` AI/AO signals, calibration, block-level ESN
-diagnostics, AO pipeline delay, arm state, and discontinuity/mode/pulse events.
-The reader also supports prior Echo Chamber HDF5 versions.
+HDF5 v6 records effective mode as `0 = open/unarmed` and `1 = closed/armed`.
+Each transition to armed output stores the selected controller, its complete
+settings, and the trigger settings. The multi-controller reader labels these
+armed intervals on the mode plot. Compressed `float32` AI/AO signals,
+calibration, AO pipeline delay, and discontinuity/pulse events are retained.
 
 ## Contributors
 

@@ -97,16 +97,19 @@ class _Pulse:
 
 class PulseActuator:
     def __init__(self, *, pulse_duration_ms: float = 5.0, pulse_frequency_hz: float = 100.0,
-                 refractory_s: float = 0.5, waveform: str = "sine"):
+                 refractory_s: float = 0.5, waveform: str = "trigger",
+                 polarity: str = "active_high"):
         self.pulse_duration_ms = float(pulse_duration_ms)
         self.pulse_frequency_hz = float(pulse_frequency_hz)
         self.refractory_s = float(refractory_s)
         if not np.all(np.isfinite((self.pulse_duration_ms, self.pulse_frequency_hz, self.refractory_s))):
             raise ValueError("pulse duration, frequency, and refractory interval must be finite")
-        if (waveform not in {"sine", "square"} or self.pulse_duration_ms <= 0
+        if (waveform not in {"trigger", "sine", "square"} or polarity not in {"active_high", "active_low"}
+                or self.pulse_duration_ms <= 0
                 or self.pulse_frequency_hz <= 0 or self.refractory_s < 0):
             raise ValueError("invalid pulse waveform settings")
         self.waveform = waveform
+        self.polarity = polarity
         self.armed = False
         self.rate_phase = 0.0
         self.rate_phase_high_water = 0.0
@@ -142,6 +145,10 @@ class PulseActuator:
         # value is advisory and never proves cancellation.
         self._reset_rate_phase()
         return canceled
+
+    def complete_preview(self) -> None:
+        """Discard display-only pulse objects while preserving rate/refractory phase."""
+        self._pulses.clear()
 
     def committed_pulse_ids(self) -> tuple[str, ...]:
         """IDs whose staged AO commands contain at least one confirmed committed sample."""
@@ -406,9 +413,12 @@ class PulseActuator:
         min_interval = int(round(self.refractory_s * sample_rate_hz))
         pulse_n = max(1, int(round(self.pulse_duration_ms * sample_rate_hz / 1000.0)))
         t = np.arange(pulse_n, dtype=np.float64) / sample_rate_hz
-        unit_wave = np.sin(2 * np.pi * self.pulse_frequency_hz * t)
+        unit_wave = (np.ones(pulse_n, dtype=np.float64) if self.waveform == "trigger"
+                     else np.sin(2 * np.pi * self.pulse_frequency_hz * t))
         if self.waveform == "square":
             unit_wave = np.sign(unit_wave)
+        if self.polarity == "active_low":
+            unit_wave = -unit_wave
         rendered = 0
         plans: list[PulsePlan] = []
         for requested in requests:

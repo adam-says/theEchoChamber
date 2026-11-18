@@ -118,6 +118,8 @@ class TriggerAndSafetyTests(unittest.TestCase):
             ctx_index=1,
             pulse_threshold_std=3.0,
             pulse_window_sec=10.0,
+            controller="esn",
+            controller_ready={"none": True, "esn": True},
         )
         state.set_mode("closed-loop")
         with self.assertRaisesRegex(ValueError, "non-zero"):

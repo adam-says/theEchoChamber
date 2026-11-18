@@ -204,7 +204,7 @@ def _assert_safety_equal(actual, expected):
 
 
 def _full_pulse_reference(config, plan, end_sample_index: int):
-    safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+    safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate, digital_trigger=True)
     onset = int(plan.source_onset_sample_index)
     plan_end = onset + int(plan.waveform_v.size)
     timeline_end = max(plan_end, int(end_sample_index))
@@ -221,7 +221,7 @@ def _full_pulse_reference(config, plan, end_sample_index: int):
 
 
 def _accounted_prefix_reference(config, plan, accounted_samples: int):
-    safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+    safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate, digital_trigger=True)
     onset = int(plan.source_onset_sample_index)
     end = onset + int(accounted_samples)
     for block_start in range(0, 1_100, config.chunk_size):
@@ -711,6 +711,7 @@ def test_h5_ao_outcome_preserves_original_origin_and_both_absolute_range_bounds(
             plan.target_onset_sample_index, controller_id="rule",
             latest_sample_index=plan.latest_sample_index,
         ))
+        state.set_armed(False)
         assert state.set_controller("pid")
         _, second_safe, _, reason = core.process(
             np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=100,

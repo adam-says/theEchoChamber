@@ -24,13 +24,24 @@ class OfflineUiContractTests(unittest.TestCase):
         for token in (
             'id="btn-acq"',
             'id="btn-arm"',
+            'id="arm-status"',
+            'id="closed-loop-controller-section"',
+            'id="closed-loop-output-section"',
             'id="fault-panel"',
             'id="pulse-polarity"',
+            'id="tab-advanced"',
+            'id="apply-output-settings"',
+            '<option value="none">No controller</option>',
             "window.location.hostname",
             "command: 'set_armed'",
-            "setTimeout(send, 100)",
+            "command: 'set_output_settings'",
         ):
             self.assertIn(token, html)
+        self.assertNotIn('id="feature-diagnostics"', html)
+        self.assertLess(html.index('id="cortex-channel"'), html.index('id="controller-select"'))
+        self.assertIn('onchange="setCortexChannel()"', html)
+        self.assertIn("if (!editableFieldsInitialized)", html)
+        self.assertNotIn("document.activeElement", html)
 
 
 if __name__ == "__main__":

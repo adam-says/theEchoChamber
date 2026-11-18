@@ -5,7 +5,7 @@ import pytest
 import echoChamber as app
 
 
-def make_state(controller: str = "esn") -> app.RuntimeState:
+def make_state(controller: str = "none") -> app.RuntimeState:
     return app.RuntimeState(
         esn_ready=True,
         start_paused=False,
@@ -14,7 +14,7 @@ def make_state(controller: str = "esn") -> app.RuntimeState:
         pulse_threshold_std=3.0,
         pulse_window_sec=10.0,
         controller=controller,
-        controller_ready={"esn": True, "rule": True, "pid": True},
+        controller_ready={"none": True, "esn": True, "rule": True, "pid": True},
     )
 
 
@@ -35,7 +35,7 @@ def test_rule_and_pid_reject_passthrough_without_changing_runtime_state(controll
     state = make_state(controller)
     before = visible_stim_state(state)
 
-    with pytest.raises(ValueError, match="fixed pulse output"):
+    with pytest.raises(ValueError, match="invalid stimulation mode"):
         state.set_stim("passthrough", 1.0)
 
     # The UI-facing mode, gain, selected controller and transaction state stay
@@ -51,41 +51,35 @@ def test_selected_rule_or_pid_still_rejects_passthrough_after_controller_switch(
     assert state.set_controller(controller)
     before = visible_stim_state(state)
 
-    with pytest.raises(ValueError, match="fixed pulse output"):
+    with pytest.raises(ValueError, match="invalid stimulation mode"):
         state.set_stim("passthrough", 1.0)
 
     assert visible_stim_state(state) == before
 
 
-def test_esn_retains_passthrough_across_controller_selection_transactions() -> None:
+def test_esn_is_pulse_only_across_controller_selection_transactions() -> None:
     state = make_state("rule")
 
-    # After selecting ESN, its legacy analog mode remains an accepted setting.
     assert state.set_controller("esn")
     before = state.snapshot()
-    state.set_stim("passthrough", 1.0)
-    passthrough = state.snapshot()
-    assert passthrough.controller == "esn"
-    assert passthrough.stim_mode == "passthrough"
-    assert passthrough.stim_gain == 1.0
-    assert passthrough.generation == before.generation + 1
-    assert passthrough.transition_pending
-    assert not passthrough.armed
+    with pytest.raises(ValueError, match="invalid stimulation mode"):
+        state.set_stim("passthrough", 1.0)
+    assert state.snapshot() == before
 
     # A later switch makes the Rule boundary authoritative; rejecting the same
     # mode leaves the selected controller and displayed setting untouched.
     state.set_stim("off", 0.0)
     assert state.set_controller("rule")
     rule_before = visible_stim_state(state)
-    with pytest.raises(ValueError, match="fixed pulse output"):
+    with pytest.raises(ValueError, match="invalid stimulation mode"):
         state.set_stim("passthrough", 1.0)
     assert visible_stim_state(state) == rule_before
 
-    # Switching back to ESN restores the accepted passthrough boundary.
+    # Switching back to ESN still exposes only pulse output.
     state.set_stim("off", 0.0)
     assert state.set_controller("esn")
-    state.set_stim("passthrough", 1.0)
+    with pytest.raises(ValueError, match="invalid stimulation mode"):
+        state.set_stim("passthrough", 1.0)
     final = state.snapshot()
     assert final.controller == "esn"
-    assert final.stim_mode == "passthrough"
-    assert final.stim_gain == 1.0
+    assert final.stim_mode == "threshold_pulse"
