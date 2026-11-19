@@ -38,8 +38,12 @@ class OfflineUiContractTests(unittest.TestCase):
         ):
             self.assertIn(token, html)
         self.assertNotIn('id="feature-diagnostics"', html)
-        self.assertLess(html.index('id="cortex-channel"'), html.index('id="controller-select"'))
-        self.assertIn('onchange="setCortexChannel()"', html)
+        self.assertLess(html.index('id="channel-name-0"'), html.index('id="controller-select"'))
+        self.assertIn('id="hardware-device"', html)
+        self.assertIn('id="hardware-gain0"', html)
+        self.assertIn('id="hardware-gain1"', html)
+        self.assertIn('id="analysis-channel"', html)
+        self.assertIn("command: 'set_channel_labels'", html)
         self.assertIn("if (!editableFieldsInitialized)", html)
         self.assertNotIn("document.activeElement", html)
 

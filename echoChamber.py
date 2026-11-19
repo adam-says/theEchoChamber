@@ -56,7 +56,12 @@ from websockets.exceptions import ConnectionClosed
 from controllers import (
     ActuatorFeedback, ControllerAction, ControllerInput, EsnController, PulseAoOutcome, PulseEvent, PulsePlan,
     PIDController, PulseActuator, RuleController,
+    controller_catalog,
+    PID_CONTROLLER_DEFAULTS, RULE_CONTROLLER_DEFAULTS, build_controller,
+    complete_controller_settings, controller_settings_for,
 )
+from echochamber.hardware import DeviceInfo, choose_ni_device, discover_ni_devices, short_channel_name
+from echochamber.cli import build_parser as build_cli_parser
 from replay import load_replay
 
 try:
@@ -159,12 +164,11 @@ def pulse_amplitude_limit_v(safety: SafetyConfig, sample_rate_hz: int,
 
 @dataclass(frozen=True)
 class AppConfig:
-    device: str = "Dev1"
+    device: str = ""
     ai_channels: tuple[str, str] = ("ai0", "ai1")
     ao_channel: str = "ao0"
-    # CONFIRMED PENDING TEST: AI0=CA3 and AI1=Cortex, based on the filename and
-    # collaborator handoff despite conflicting metadata in the sample HDF5.
-    electrode_labels: tuple[str, str] = ("CA3", "Cortex")
+    hardware_inventory: tuple[DeviceInfo, ...] = ()
+    electrode_labels: tuple[str, str] = ("AI0", "AI1")
     source_channel_regions: Optional[tuple[str, str]] = None
     # MultiClamp Primary Output voltage gain (output mV / electrode mV).
     # Electrode-referred input is therefore DAQ_V * 1000 / gain, in mV.
@@ -175,7 +179,9 @@ class AppConfig:
     # (currently assumed to be mV) to NI AO volts before the UI stim gain.
     # CONFIRMED PENDING TEST: one NI AO volt per physical ESN output unit.
     ao_command_gain_v_per_esn_unit: float = 1.0
-    ctx_index: int = 1
+    # Kept as ctx_index internally for compatibility with the unchanged ESN
+    # adapter. In the general application this is the selected analysis input.
+    ctx_index: int = 0
     sample_rate: int = 20_000
     processing_block_ms: float = 5.0
     ao_target_lead_ms: float = 100.0
@@ -255,7 +261,7 @@ class AppConfig:
         if not math.isfinite(self.ao_command_gain_v_per_esn_unit) or self.ao_command_gain_v_per_esn_unit <= 0:
             raise ValueError("AO command gain must be finite and positive")
         if self.ctx_index not in (0, 1):
-            raise ValueError("ctx_index must be 0 or 1")
+            raise ValueError("analysis channel index must be 0 or 1")
         if self.source_channel_regions is not None and len(self.source_channel_regions) != 2:
             raise ValueError("source_channel_regions must contain exactly two labels")
         if self.sample_rate <= 0:
@@ -359,7 +365,7 @@ def state_message(snapshot: StateSnapshot) -> dict[str, Any]:
         "fault": snapshot.fault,
         "esn_ready": snapshot.esn_ready,
         "channels": list(snapshot.electrode_labels),
-        "cortex_ai": f"ai{snapshot.ctx_index}",
+        "analysis_channel": snapshot.ctx_index,
         "input_mapping_locked": snapshot.input_mapping_locked,
         "trigger_duration_ms": snapshot.trigger_duration_ms,
         "trigger_polarity": snapshot.trigger_polarity,
@@ -679,17 +685,30 @@ class RuntimeState:
                 self._armed = False
             self._pulse_polarity = value
 
-    def set_cortex_channel(self, channel: str) -> tuple[str, str]:
-        """Assign Cortex/CA3 to physical AI0/AI1 before recording begins."""
-        if channel not in {"ai0", "ai1"}:
-            raise ValueError("Cortex channel must be ai0 or ai1")
+    def set_channel_labels(self, labels: tuple[str, str]) -> tuple[str, str]:
+        cleaned = tuple(str(label).strip() for label in labels)
+        if len(cleaned) != 2 or any(not label for label in cleaned):
+            raise ValueError("both channel names must be non-empty")
+        if any(len(label) > 64 for label in cleaned):
+            raise ValueError("channel names must be at most 64 characters")
         with self._lock:
             if self._recording:
-                raise ValueError("stop recording before changing the Cortex/CA3 channel assignment")
-            self._ctx_index = 0 if channel == "ai0" else 1
-            self._electrode_labels = (("Cortex", "CA3") if self._ctx_index == 0
-                                      else ("CA3", "Cortex"))
+                raise ValueError("stop recording before changing channel names")
+            self._electrode_labels = cleaned
             return self._electrode_labels
+
+    def set_analysis_channel(self, index: int) -> None:
+        if index not in (0, 1):
+            raise ValueError("analysis channel must be input 1 or input 2")
+        with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before changing the analysis channel")
+            if index != self._ctx_index:
+                self._ctx_index = int(index)
+                self._calibration_epoch += 1
+                self._controller_calibrated.update({"rule": False, "pid": False})
+                self._generation += 1
+                self._transition_pending = True
 
     def update_controller_calibration(self, controller: str, calibrated: bool, *,
                                       generation: Optional[int] = None,
@@ -1173,11 +1192,9 @@ class H5Recorder:
             )
             self._electrode_dataset.attrs["channel_labels"] = np.asarray(self.config.electrode_labels, dtype=string_type)
             self._electrode_dataset.attrs["channel_roles"] = np.asarray(
-                ["Cortex" if i == self.config.ctx_index else "CA3" for i in range(2)], dtype=string_type)
+                ["input_1", "input_2"], dtype=string_type)
             regions = (self.config.source_channel_regions or tuple(
-                "CA3" if "ca3" in label.casefold() else
-                "EC" if label.strip().casefold() == "ec" or "entorhinal" in label.casefold() else
-                "Cortex" for label in self.config.electrode_labels))
+                label for label in self.config.electrode_labels))
             self._electrode_dataset.attrs["channel_regions"] = np.asarray(
                 regions, dtype=string_type)
             self._electrode_dataset.attrs["unit"] = "mV"
@@ -1291,6 +1308,24 @@ class H5Recorder:
                 replace_updates["ctx_index"] = int(ctx_index)
             self.metadata["configuration"] = dict(self.metadata["configuration"], **updates)
             self.config = dataclasses.replace(self.config, **replace_updates)
+
+    def set_hardware_mapping(self, *, device: str, ai_channels: tuple[str, str],
+                             ao_channel: str, amplifier_gain: tuple[float, float],
+                             labels: tuple[str, str]) -> None:
+        """Apply a pre-acquisition mapping to the next recording's metadata."""
+        with self._lock:
+            if self._accepting or self._file:
+                raise RuntimeError("cannot change hardware mapping while recording")
+            updates = {
+                "device": device, "ai_channels": list(ai_channels), "ao_channel": ao_channel,
+                "amplifier_gain": list(amplifier_gain), "electrode_labels": list(labels),
+            }
+            self.metadata["configuration"] = dict(self.metadata["configuration"], **updates)
+            self.config = dataclasses.replace(
+                self.config, device=device, ai_channels=ai_channels,
+                ao_channel=ao_channel, amplifier_gain=amplifier_gain,
+                electrode_labels=labels,
+            )
 
     def submit(self, block: RecordBlock) -> None:
         started = time.perf_counter_ns()
@@ -2061,8 +2096,8 @@ class ProcessingCore:
             validity_mask=np.ones(config.chunk_size, dtype=bool),
             stimulated_mask=np.zeros(config.chunk_size, dtype=bool),
             channel_labels=initial_state.electrode_labels,
-            roles=tuple("CA3" if i != initial_state.ctx_index else "Cortex" for i in range(2)),
-            latest_sample_index=config.chunk_size - 1, region="CA3", generation=-1,
+            roles=("input_1", "input_2"),
+            latest_sample_index=config.chunk_size - 1, region="input", generation=-1,
             feedback=ActuatorFeedback(False, "warm-up", armed=False),
         )
         for name in ("rule", "pid"):
@@ -2274,10 +2309,7 @@ class ProcessingCore:
         )
         input_ctx = snapshot.ctx_index if input_ctx_index is None else int(input_ctx_index)
         labels = tuple(input_labels or snapshot.electrode_labels)
-        roles = tuple(input_roles or tuple(
-            "CA3" if "ca3" in label.casefold() else "Cortex" if i == input_ctx else "unknown"
-            for i, label in enumerate(labels)
-        ))
+        roles = tuple(input_roles or ("input_1", "input_2"))
         source_interpretation_signature = (
             float(self.config.sample_rate), input_ctx, labels, roles,
             "electrode_mV" if input_is_electrode_mV else "ni_ai_raw_V",
@@ -2441,10 +2473,9 @@ class ProcessingCore:
                 ctx_index=snapshot.ctx_index if input_ctx_index is None else input_ctx_index,
                 validity_mask=valid, stimulated_mask=stimulated,
                 channel_labels=input_labels or snapshot.electrode_labels,
-                roles=input_roles or tuple("CA3" if "ca3" in label.casefold() else "Cortex" if i == snapshot.ctx_index else "unknown"
-                                           for i, label in enumerate(snapshot.electrode_labels)),
+                roles=input_roles or ("input_1", "input_2"),
                 latest_sample_index=source_sample_index + self.config.chunk_size - 1,
-                region="CA3", generation=snapshot.generation, feedback=dataclasses.replace(
+                region="input", generation=snapshot.generation, feedback=dataclasses.replace(
                     self._feedback, accepted=True, reason="preview", armed=True),
             )
             started = time.perf_counter_ns()
@@ -2684,6 +2715,8 @@ class ProcessingCore:
         if snapshot.recording and snapshot.acquiring:
             armed_settings = {
                 "controller": snapshot.controller,
+                "analysis_channel": snapshot.ctx_index,
+                "analysis_channel_name": snapshot.electrode_labels[snapshot.ctx_index],
                 "controller_settings": dict(snapshot.controller_settings),
                 "pulse_detection": {
                     "threshold_std": snapshot.pulse_threshold_std,
@@ -2749,45 +2782,6 @@ class UiJob:
     display_jobs_replaced: int
     display_interpretation_generation: int
     display_window_capacity_points: int
-
-
-RULE_CONTROLLER_DEFAULTS: Final = {"upper_z": 3.0, "lower_z": 1.5, "band_hz": (100.0, 250.0)}
-PID_CONTROLLER_DEFAULTS: Final = {"kp": 0.0, "ki": 0.0, "kd": 0.0, "target_z": 0.0,
-    "direction": 1, "max_rate_hz": 2.0, "update_ms": 5.0, "derivative_tau_s": 0.020,
-    "band_hz": (100.0, 250.0)}
-
-
-def controller_settings_for(controller: str, supplied: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    if controller not in {"rule", "pid"}:
-        raise ValueError("settings are available only for Rule and PID controllers")
-    defaults = RULE_CONTROLLER_DEFAULTS if controller == "rule" else PID_CONTROLLER_DEFAULTS
-    value = dict(defaults)
-    if supplied:
-        unknown = set(supplied) - set(defaults)
-        if unknown:
-            raise ValueError(f"unknown {controller} settings: {sorted(unknown)}")
-        value.update(supplied)
-    if "band_hz" in value:
-        band = value["band_hz"]
-        if not isinstance(band, (list, tuple)) or len(band) != 2:
-            raise ValueError("band_hz must contain low and high frequencies")
-        value["band_hz"] = tuple(float(v) for v in band)
-    return value
-
-
-def complete_controller_settings(controller: str, supplied: dict[str, Any]) -> dict[str, Any]:
-    if controller not in {"rule", "pid"}:
-        raise ValueError("settings are available only for Rule and PID controllers")
-    defaults = RULE_CONTROLLER_DEFAULTS if controller == "rule" else PID_CONTROLLER_DEFAULTS
-    missing = set(defaults) - set(supplied)
-    if missing:
-        raise ValueError(f"controller settings transaction is incomplete; missing {sorted(missing)}")
-    return controller_settings_for(controller, supplied)
-
-
-def build_controller(controller: str, sample_rate: float, settings: Optional[dict[str, Any]] = None) -> Any:
-    values = controller_settings_for(controller, settings)
-    return RuleController(sample_rate, **values) if controller == "rule" else PIDController(sample_rate, **values)
 
 
 class AsyncUiProcessingCore(ProcessingCore):
@@ -2923,7 +2917,6 @@ class AsyncUiProcessingCore(ProcessingCore):
                     "safety_trip": job.safety_reason,
                     "telemetry": telemetry,
                     "channels": list(snapshot.electrode_labels),
-                    "cortex_ai": f"ai{snapshot.ctx_index}",
                     "ao_is_command": True,
                     "ai_unit": "mV",
                     "ao_unit": "V",
@@ -4403,6 +4396,10 @@ class RealDaq(BaseDaq):
         }
 
     def run(self) -> None:
+        while self.state.snapshot().running and not self.state.snapshot().acquiring:
+            time.sleep(0.05)
+        if not self.state.snapshot().running:
+            return
         info = self.preflight()
         LOG.info("Hardware preflight passed: %s", info)
         terminal_name = {"DIFFERENTIAL": "DIFF", "PSEUDODIFFERENTIAL": "PSEUDO_DIFF"}.get(
@@ -4519,19 +4516,8 @@ def load_mock_replay(path: Path, electrode_labels: tuple[str, str], sample_rate:
     replay = load_replay(path)
     if replay.sample_rate_hz != sample_rate:
         raise ValueError(f"mock replay rate {replay.sample_rate_hz:g} Hz does not match configured {sample_rate} Hz")
-    def role(label: str) -> str:
-        lowered = label.casefold()
-        return "CA3" if "ca3" in lowered else "Cortex" if any(key in lowered for key in ("cortex", "ctx", "ec")) else "unknown"
-    indexes = {role(label): i for i, label in enumerate(replay.channel_labels)}
-    requested_roles = [role(label) for label in electrode_labels]
-    if len(indexes) < 2 or set(requested_roles) != set(indexes):
-        raise ValueError(f"mock replay channels {replay.channel_labels} do not match configured {electrode_labels}")
-    order = [indexes[name] for name in requested_roles]
-    return dataclasses.replace(replay, electrode_mV=replay.electrode_mV[order],
-                               raw_V=replay.raw_V[order] if replay.raw_V is not None else None,
-                               channel_labels=electrode_labels,
-                               channel_roles=tuple(replay.channel_roles[i] for i in order),
-                               ctx_index=order.index(replay.ctx_index))
+    return dataclasses.replace(replay, channel_labels=electrode_labels,
+                               channel_roles=("input_1", "input_2"), ctx_index=0)
 
 
 class MockDaq(BaseDaq):
@@ -4571,7 +4557,7 @@ class MockDaq(BaseDaq):
                     electrode_mv, sample_index=source_index,
                     ao_target_sample_index=source_index + self.config.ao_lead_samples,
                     input_is_electrode_mV=True, raw_ai_V=raw_v,
-                    input_roles=tuple("Cortex" if i == snapshot.ctx_index else "CA3" for i in range(2)),
+                    input_roles=("input_1", "input_2"),
                     input_labels=snapshot.electrode_labels, input_ctx_index=snapshot.ctx_index,
                 )
                 if self.state.snapshot().mode != "closed-loop":
@@ -4661,7 +4647,18 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     raise ValueError("command must be a JSON object with a command string")
                 name = command["command"]
                 response_extra: dict[str, Any] = {}
-                if name == "start_recording":
+                if name == "get_configuration":
+                    response_extra.update({
+                        "hardware": {
+                            "selected_device": config.device,
+                            "selected_ai": list(config.physical_ai_channels[:2]) if config.device else [],
+                            "selected_ao": config.physical_ao_channel if config.device else "",
+                            "amplifier_gain": list(config.amplifier_gain),
+                            "devices": [item.as_dict() for item in config.hardware_inventory],
+                        },
+                        "controller_catalog": controller_catalog(),
+                    })
+                elif name == "start_recording":
                     recording_path = recorder.start(command.get("filename"))
                     state.set_recording(True)
                     response_extra["filename"] = recording_path.name
@@ -4669,6 +4666,9 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     state.set_recording(False)
                     await asyncio.to_thread(recorder.stop_recording)
                 elif name == "start_acquisition":
+                    if config.mock_replay is None and not config.device:
+                        raise ValueError("select an acquisition device in Advanced Settings first")
+                    state.lock_input_mapping()
                     state.set_acquiring(True)
                 elif name == "stop_acquisition":
                     state.set_mode("control")
@@ -4715,9 +4715,50 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     state.set_pulse_window_sec(float(command.get("pulse_window_sec")))
                 elif name == "set_pulse_polarity":
                     state.set_pulse_polarity(str(command.get("pulse_polarity", "")))
-                elif name == "set_cortex_channel":
-                    labels = state.set_cortex_channel(str(command.get("channel", "")))
+                elif name == "set_channel_labels":
+                    supplied = command.get("labels")
+                    if not isinstance(supplied, list) or len(supplied) != 2:
+                        raise ValueError("labels must contain exactly two channel names")
+                    native = tuple(short_channel_name(channel)
+                                   for channel in config.physical_ai_channels[:2])
+                    labels = state.set_channel_labels(tuple(
+                        str(supplied[index]).strip() or native[index] for index in range(2)
+                    ))
                     recorder.set_electrode_labels(labels)
+                elif name == "set_analysis_channel":
+                    state.set_analysis_channel(int(command.get("index")))
+                elif name == "set_hardware":
+                    snapshot = state.snapshot()
+                    if snapshot.input_mapping_locked or snapshot.acquiring or snapshot.recording:
+                        raise ValueError("hardware mapping is fixed after acquisition has started")
+                    device_name = str(command.get("device", ""))
+                    device = next((item for item in config.hardware_inventory
+                                   if item.name == device_name), None)
+                    if device is None:
+                        raise ValueError("selected NI device is not available")
+                    ai = tuple(str(value) for value in command.get("ai", ()))
+                    ao = str(command.get("ao", ""))
+                    gains_raw = command.get("amplifier_gain")
+                    if not isinstance(gains_raw, list) or len(gains_raw) != 2:
+                        raise ValueError("amplifier_gain must contain exactly two values")
+                    gains = tuple(float(value) for value in gains_raw)
+                    if not all(math.isfinite(value) and value > 0 for value in gains):
+                        raise ValueError("amplifier gains must be finite and greater than zero")
+                    if len(ai) != 2 or len(set(ai)) != 2:
+                        raise ValueError("select two distinct input channels")
+                    if any(value not in device.ai_channels for value in ai):
+                        raise ValueError("selected input channel is not available on this device")
+                    if ao not in device.ao_channels:
+                        raise ValueError("selected output channel is not available on this device")
+                    object.__setattr__(config, "device", device.name)
+                    object.__setattr__(config, "ai_channels", ai)
+                    object.__setattr__(config, "ao_channel", ao)
+                    object.__setattr__(config, "amplifier_gain", gains)
+                    labels = tuple(short_channel_name(value) for value in ai)
+                    state.set_channel_labels(labels)
+                    recorder.set_hardware_mapping(
+                        device=device.name, ai_channels=ai, ao_channel=ao,
+                        amplifier_gain=gains, labels=labels)
                 elif name == "clear_fault":
                     raise ValueError("faults are latched; safely restart the application after correcting the cause")
                 elif name == "shutdown":
@@ -4758,58 +4799,13 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Echo Chamber compact HDF5 closed-loop LFP system")
-    parser.add_argument(
-        "--mock", action="store_true",
-        help=f"replay the bundled sample recording ({DEFAULT_MOCK_REPLAY.relative_to(BASE_DIR)})",
+    return build_cli_parser(
+        base_dir=BASE_DIR, default_mock_replay=DEFAULT_MOCK_REPLAY, esn_artifact=ESN_ARTIFACT,
+        passthrough_dc_block_hz=DEFAULT_PASSTHROUGH_DC_BLOCK_HZ,
+        pulse_threshold_std=DEFAULT_PULSE_THRESHOLD_STD,
+        pulse_window_sec=DEFAULT_PULSE_WINDOW_SEC,
+        dry_test_allow_sustained_ao=DRY_TEST_ALLOW_SUSTAINED_AO,
     )
-    parser.add_argument(
-        "--mock-replay", type=Path,
-        help="replay another Echo Chamber .h5 recording; implies --mock",
-    )
-    parser.add_argument("--mock-overload-ms", type=float, default=0.0, help="inject processing delay for overload tests")
-    parser.add_argument("--device", default="Dev1")
-    parser.add_argument("--ai", nargs=2, default=("ai0", "ai1"), metavar=("ELECTRODE_1", "ELECTRODE_2"))
-    parser.add_argument("--ao", default="ao0")
-    parser.add_argument(
-        "--hardware-profile", type=Path,
-        help="calibration/safety profile (real-hardware default: included pending-test profile)",
-    )
-    parser.add_argument("--amplifier-gain", nargs=2, type=float,
-                        metavar=("ELECTRODE_1", "ELECTRODE_2"),
-                        help="override MultiClamp output gains; logged as pending test on real hardware")
-    parser.add_argument("--ao-command-gain", type=float,
-                        help="override NI AO volts per ESN output unit; logged on real hardware")
-    parser.add_argument("--stim-monitor-ai", help="optional AI channel measuring actual stimulus")
-    parser.add_argument("--terminal-config", default="RSE", choices=("DIFFERENTIAL", "RSE", "NRSE"))
-    parser.add_argument("--sample-rate", type=int, default=20_000)
-    parser.add_argument("--processing-block-ms", type=float, default=5.0,
-                        help="DAQ/ESN processing interval in milliseconds")
-    parser.add_argument("--ao-target-lead-ms", type=float, default=100.0,
-                        help="desired queued AO duration; refill and batching are automatic")
-    parser.add_argument("--passthrough-dc-block-hz", type=float, default=DEFAULT_PASSTHROUGH_DC_BLOCK_HZ)
-    parser.add_argument("--pulse-threshold-std", type=float, default=DEFAULT_PULSE_THRESHOLD_STD)
-    parser.add_argument("--pulse-window-sec", type=float, default=DEFAULT_PULSE_WINDOW_SEC)
-    parser.add_argument("--pulse-polarity", choices=("absolute", "positive", "negative"), default="absolute")
-    parser.add_argument("--trigger-duration-ms", type=float, default=5.0)
-    parser.add_argument("--trigger-polarity", choices=("active_high", "active_low"), default="active_high")
-    parser.add_argument("--trigger-refractory-s", type=float, default=0.5)
-    parser.add_argument("--model-artifact", type=Path, default=ESN_ARTIFACT)
-    parser.add_argument("--controller", choices=("none", "rule", "pid", "esn"), default="none")
-    parser.add_argument("--controller-config", type=Path, help="JSON settings for the selected rule or PID controller")
-    parser.add_argument("--esn-backend", choices=("auto", "numpy", "numba"), default="auto")
-    parser.add_argument("--max-command-v", type=float)
-    parser.add_argument("--max-slew-v-per-s", type=float)
-    parser.add_argument("--dry-test-allow-sustained-ao", action="store_true",
-                        default=DRY_TEST_ALLOW_SUSTAINED_AO,
-                        help="scope/dummy-load only: disable charge, duty-cycle, and continuous-output trips")
-    parser.add_argument("--record-dir", type=Path, default=BASE_DIR / "recordings")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--start-paused", action="store_true")
-    parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--run-seconds", type=float, help="stop automatically; useful for soak tests")
-    return parser
 
 
 def load_hardware_profile(path: Path) -> dict[str, Any]:
@@ -4830,8 +4826,6 @@ def load_hardware_profile(path: Path) -> dict[str, Any]:
     required = {
         "amplifier_gain",
         "ao_command_gain_v_per_esn_unit",
-        "electrode_labels",
-        "ctx_index",
         "safety",
     }
     missing = sorted(required - set(profile))
@@ -4853,15 +4847,8 @@ def load_hardware_profile(path: Path) -> dict[str, Any]:
     if missing_safety:
         raise ValueError(f"hardware profile safety is missing fields: {missing_safety}")
     gains = profile.get("amplifier_gain")
-    labels = profile.get("electrode_labels")
     if not isinstance(gains, list) or len(gains) != 2:
         raise ValueError("hardware profile amplifier_gain must contain exactly two values")
-    if not isinstance(labels, list) or len(labels) != 2 or not all(
-        isinstance(label, str) and label.strip() for label in labels
-    ):
-        raise ValueError("hardware profile electrode_labels must contain two non-empty labels")
-    if profile.get("ctx_index") not in (0, 1):
-        raise ValueError("hardware profile ctx_index must be 0 or 1")
     numeric_values = {
         "amplifier_gain[0]": gains[0],
         "amplifier_gain[1]": gains[1],
@@ -4876,6 +4863,22 @@ def load_hardware_profile(path: Path) -> dict[str, Any]:
 
 def config_from_args(args: argparse.Namespace) -> AppConfig:
     mock_replay = args.mock_replay.resolve() if args.mock_replay else (DEFAULT_MOCK_REPLAY if args.mock else None)
+    selected_device = None
+    discovered_devices = ()
+    if mock_replay is None:
+        if not HAS_NIDAQMX:
+            raise RuntimeError("nidaqmx and the native NI-DAQmx driver are required")
+        try:
+            discovered_devices = discover_ni_devices(nidaqmx)
+        except Exception as exc:
+            # Importing nidaqmx can succeed on a machine where the native driver
+            # is unavailable (notably macOS). Keep configuration inspectable;
+            # acquisition remains paused and cannot start without a device.
+            LOG.warning("NI device discovery unavailable: %s: %s", type(exc).__name__, exc)
+            discovered_devices = ()
+        if args.device or len(discovered_devices) == 1:
+            selected_device = (choose_ni_device(discovered_devices, args.device)
+                               if discovered_devices else None)
     profile_path = (
         args.hardware_profile.resolve()
         if args.hardware_profile
@@ -4911,16 +4914,9 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         if args.ao_command_gain is not None
         else profile.get("ao_command_gain_v_per_esn_unit", 1.0)
     )
-    electrode_labels = tuple(profile.get("electrode_labels", ("CA3", "Cortex")))
-    ctx_index = int(profile.get("ctx_index", 1))
+    electrode_labels = tuple(short_channel_name(channel) for channel in args.ai)
+    ctx_index = 0
     replay_data = load_replay(mock_replay) if mock_replay is not None else None
-    source_channel_regions = None
-    if replay_data is not None:
-        electrode_labels = replay_data.channel_labels
-        ctx_index = replay_data.ctx_index
-        configured_regions = replay_data.metadata.get("channel_regions")
-        if isinstance(configured_regions, (list, tuple)) and len(configured_regions) == 2:
-            source_channel_regions = tuple(str(region) for region in configured_regions)
     controller_settings = {
         "rule": controller_settings_for("rule"),
         "pid": controller_settings_for("pid"),
@@ -4934,11 +4930,13 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         controller_settings[args.controller] = controller_settings_for(args.controller, loaded_settings)
         build_controller(args.controller, args.sample_rate, controller_settings[args.controller])
     return AppConfig(
-        device=args.device,
+        device=(selected_device.name if selected_device is not None else
+                (args.device or ("mock" if mock_replay else ""))),
         ai_channels=tuple(args.ai),
         ao_channel=args.ao,
+        hardware_inventory=discovered_devices,
         electrode_labels=electrode_labels,
-        source_channel_regions=source_channel_regions,
+        source_channel_regions=None,
         ctx_index=ctx_index,
         amplifier_gain=amplifier_gain,
         ao_command_gain_v_per_esn_unit=ao_command_gain,
@@ -4965,7 +4963,9 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         mock_replay=mock_replay,
         mock_replay_data=replay_data,
         actual_stim_monitor_channel=args.stim_monitor_ai,
-        start_paused=args.start_paused,
+        # Real hardware waits for an explicit Play action so the detected board
+        # and channel mapping can be reviewed in Advanced Settings first.
+        start_paused=(args.start_paused or mock_replay is None),
         open_browser=not args.no_browser,
         safety=SafetyConfig(
             max_command_v=float(
@@ -5047,13 +5047,21 @@ async def main() -> int:
         "trigger_polarity": initial.trigger_polarity,
         "trigger_refractory_s": initial.trigger_refractory_s,
         "fault": initial.fault, "esn_ready": initial.esn_ready,
-        "channels": list(initial.electrode_labels), "cortex_ai": f"ai{initial.ctx_index}",
+        "channels": list(initial.electrode_labels), "analysis_channel": initial.ctx_index,
         "fs": config.sample_rate / config.visual_downsample,
         "sample_rate_hz": config.sample_rate, "ai_unit": "mV", "ao_unit": "V",
         "amplifier_gain": list(config.amplifier_gain),
         "ao_command_gain_v_per_esn_unit": config.ao_command_gain_v_per_esn_unit,
         "input_source_kind": ("replay_electrode_mV" if config.mock_replay is not None
                               else "ni_ai_raw_V"),
+        "hardware": {
+            "selected_device": config.device,
+            "selected_ai": list(config.physical_ai_channels[:2]) if config.device else [],
+            "selected_ao": config.physical_ao_channel if config.device else "",
+            "amplifier_gain": list(config.amplifier_gain),
+            "devices": [item.as_dict() for item in config.hardware_inventory],
+        },
+        "controller_catalog": controller_catalog(),
     }), allow_nan=False))
     metadata = {
         "application": "echoChamber.py",

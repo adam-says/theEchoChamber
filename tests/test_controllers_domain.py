@@ -440,9 +440,9 @@ def test_rule_rejects_invalid_threshold_configuration(kwargs):
         RuleController(1000, **kwargs)
 
 
-def test_ca3_selection_is_case_insensitive_and_independent_of_channel_order():
+def test_explicit_analysis_channel_is_independent_of_biological_labels():
     fs = 1000
-    c = RuleController(fs)
+    c = RuleController(fs, analysis_channel=1)
     c.envelope.baseline = (.1, .02)
     x = np.random.default_rng(33).normal(size=100)
     samples = np.vstack((np.zeros(100), x))
@@ -453,8 +453,8 @@ def test_ca3_selection_is_case_insensitive_and_independent_of_channel_order():
     assert c._source[2] == "ca3-input"
     duplicate = ControllerInput(samples, 100, fs, 0, np.ones(100, bool), np.zeros(100, bool),
         ("a", "b"), ("CA3", "ca3"), 199, "CA3", 1)
-    with pytest.raises(ValueError, match="exactly one CA3"):
-        c.step(duplicate)
+    c.step(duplicate)
+    assert c._source[1] == 1
 
 
 @pytest.mark.parametrize("kwargs", [

@@ -65,15 +65,3 @@ class ControllerDiagnostics:
 class StepResult:
     action: ControllerAction
     diagnostics: ControllerDiagnostics
-
-
-def ca3_channel_index(roles: tuple[str, ...]) -> int:
-    """Validate regional roles and find CA3 without assuming physical channel order."""
-    matches = [i for i, role in enumerate(roles) if str(role).casefold() == "ca3"]
-    if len(matches) != 1:
-        raise ValueError(f"controller input requires exactly one CA3 role; found {len(matches)}")
-    if len(roles) == 2:
-        cortical = [i for i, role in enumerate(roles) if str(role).casefold() in {"cortex", "ec"}]
-        if len(cortical) != 1 or cortical[0] == matches[0]:
-            raise ValueError("two-channel controller input requires one CA3 and one Cortex/EC role")
-    return matches[0]

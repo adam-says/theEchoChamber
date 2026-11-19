@@ -221,8 +221,8 @@ python echoChamber.py --mock
 The application starts in open-loop mode with no controller selected and output
 unarmed. Mock replay is paced from the input stream without an independent
 simulated AO clock, so it is intended for workflow and controller-preview tests,
-not as a claim about NI timing. The sidecar beside the sample makes its AI0=CA3,
-AI1=Cortex mapping and the conflict with its embedded metadata explicit.
+not as a claim about NI timing. New sessions use the physical names `AI0` and
+`AI1` until the operator assigns experiment-specific channel names.
 
 Use another Echo Chamber recording:
 
@@ -239,8 +239,14 @@ The default command now uses the corrected artifact and the included
 python echoChamber.py
 ```
 
-The profile records these confirmed-pending-test assumptions: AI0=CA3,
-AI1=Cortex, amplifier gain 10, one AO volt per ESN physical output unit, absolute
+If exactly one NI board is visible, Echo Chamber selects it automatically; it
+does not assume that the board is named `Dev1`. With multiple boards, startup
+pauses acquisition until a device and its two AI channels and AO trigger channel
+are selected in Advanced Settings. `--device`, `--ai`, and `--ao` remain
+available for reproducible scripted runs.
+
+The profile records these confirmed-pending-test assumptions: amplifier gain
+10, one AO volt per ESN physical output unit, absolute
 pulse polarity, and the current ISO-Flex-oriented safety values. The application
 warns but does not refuse the run. Command-line calibration/safety overrides are
 also permitted and logged.
@@ -264,12 +270,13 @@ physical AO. Recording is independent and remains available while output is
 armed. Controller selection and controller/trigger settings are locked while
 armed; returning to open-loop automatically disarms output.
 
-The main interface also contains the experiment-specific Cortex assignment
-(AI0 or AI1); the other input is treated as CA3. The Advanced settings tab
-contains the stimulus-isolator trigger level, duration, polarity, and minimum
-interval. These command-level values must be checked against the isolator manual
-and verified on an oscilloscope before an electrode is connected. The tab is
-also the intended home for future DAQ-specific profiles and channel connections.
+The main interface contains editable names for both acquired inputs. Their
+defaults are the selected physical channel names (`AI0`, `AI1`, and so on), and
+custom names are used in plot titles and HDF5 metadata. Advanced Settings owns
+the DAQ device/channel mapping and stimulus-isolator trigger level, duration,
+polarity, and minimum interval. These command-level values must be checked
+against the isolator manual and verified on an oscilloscope before an electrode
+is connected.
 
 ## Select and validate a controller
 
@@ -279,7 +286,10 @@ and displays its proposed trigger timing, but physical AO remains idle until the
 operator arms it. All controllers produce pulses; analog ESN passthrough is not
 part of this branch. Select a controller from the browser UI or with
 `--controller`.
-The rule and PID controllers use the causal CA3 envelope from 100 to 250 Hz.
+Every controller receives both acquired channels. One-channel controllers expose
+an Analysis channel selector; algorithms that need both channels may use both.
+The rule and PID controllers use a causal envelope from 100 to 250 Hz on the
+selected input.
 The envelope smooths squared values over 10 ms. Rule and PID each need one
 second of settling and ten valid unstimulated seconds before they are ready.
 The rule controller triggers above 3 standard deviations and rearms below
@@ -291,6 +301,9 @@ complete. You must arm explicitly. The hardware PID settings are zero-gain in
 The nonzero values in
 [`controller_configs/pid_synthetic_demo.json`](controller_configs/pid_synthetic_demo.json)
 are for software demonstrations only. They are not hardware tuning values.
+See [the custom-controller template](docs/custom_controllers.md) for the typed
+input/output contract. Controllers request pulses but never select DAQ hardware
+or generate trigger voltages directly.
 The separate `--tracking-simulation` validation uses the software-only PID
 preset `kp=0.2`, `ki=0.06`, `kd=0`, and `target_z=1`. It does not change the
 hardware PID settings.

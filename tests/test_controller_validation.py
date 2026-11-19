@@ -433,7 +433,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                 self.assertEqual([x.decode() if isinstance(x, bytes) else str(x)
                                   for x in channel_data.attrs["channel_labels"]], ["CA3", "EC"])
                 self.assertEqual([x.decode() if isinstance(x, bytes) else str(x)
-                                  for x in channel_data.attrs["channel_roles"]], ["CA3", "Cortex"])
+                                  for x in channel_data.attrs["channel_roles"]], ["input_1", "input_2"])
                 self.assertEqual([x.decode() if isinstance(x, bytes) else str(x)
                                   for x in channel_data.attrs["channel_regions"]], ["CA3", "EC"])
                 metadata = json.loads(recorded.attrs["metadata_json"])

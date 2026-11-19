@@ -298,7 +298,7 @@ def test_mock_daq_latched_fault_stops_source_cursor_without_dummy_frames(
     viewed = load_recording(recording_path)
     assert viewed.data.shape[1] == config.chunk_size
     np.testing.assert_array_equal(viewed.data[0], np.arange(config.chunk_size))
-    electrode_row = viewed.rows.index("CA3_electrode_mV")
+    electrode_row = viewed.rows.index("AI0_electrode_mV")
     np.testing.assert_array_equal(viewed.data[electrode_row], replay.electrode_mV[0, :config.chunk_size])
     with h5py.File(recording_path, "r") as h5:
         assert int(h5.attrs["committed_samples"]) == config.chunk_size

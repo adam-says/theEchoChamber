@@ -13,7 +13,7 @@ import numpy as np
 
 CANONICAL_SCHEMA = "echo-chamber-replay"
 CANONICAL_VERSION = 1
-LEGACY_TAGS = {"echoChamber_H5_v1", "echoChamber_H5_v2", "echoChamber_H5_v3", "echoChamber_H5_v4", "echoChamber_H5_v5"}
+LEGACY_TAGS = {"echoChamber_H5_v1", "echoChamber_H5_v2", "echoChamber_H5_v3", "echoChamber_H5_v4", "echoChamber_H5_v5", "echoChamber_H5_v6"}
 
 
 @dataclass(frozen=True)
@@ -104,7 +104,7 @@ def _load_canonical(f: h5py.File, path: Path) -> ReplayData:
     metadata["channel_regions"] = list(regions)
     ctx_indices = [i for i, role in enumerate(roles) if role.casefold() in {"cortex", "ctx", "ec"}]
     segments = _segments_from_metadata(metadata, count)
-    return ReplayData(values, fs, labels, roles, ctx_indices[0], metadata, segments=segments)
+    return ReplayData(values, fs, labels, roles, ctx_indices[0] if ctx_indices else 0, metadata, segments=segments)
 
 
 def _load_legacy(f: h5py.File, path: Path) -> ReplayData:
@@ -114,7 +114,7 @@ def _load_legacy(f: h5py.File, path: Path) -> ReplayData:
     metadata = _metadata(f)
     config = metadata.get("configuration", {})
     sample_ids = None
-    if "signals/electrode_mV" in f and tag == "echoChamber_H5_v5":
+    if "signals/electrode_mV" in f and tag in {"echoChamber_H5_v5", "echoChamber_H5_v6"}:
         ds = f["signals/electrode_mV"]
         if _text(ds.attrs.get("unit", "")) != "mV":
             raise ValueError("Echo Chamber v5 electrode_mV unit must be exactly mV")
@@ -125,7 +125,8 @@ def _load_legacy(f: h5py.File, path: Path) -> ReplayData:
         if len(regions) != 2:
             raise ValueError("Echo Chamber v5 electrode_mV requires two channel_regions")
         metadata["channel_regions"] = list(regions)
-        ctx_index = next(i for i, role in enumerate(roles) if role.casefold() == "cortex")
+        ctx_index = next((i for i, role in enumerate(roles) if role.casefold() == "cortex"),
+                         int(config.get("ctx_index", 0)))
         fs = float(f.attrs.get("sample_rate_hz", 0))
         first = int(f.attrs.get("first_ai_sample_index", 0))
         count = min(int(f.attrs.get("committed_samples", ds.shape[1])), ds.shape[1])
@@ -187,7 +188,7 @@ def _load_legacy(f: h5py.File, path: Path) -> ReplayData:
         labels = sidecar_labels
         roles = tuple("Cortex" if i == ctx_index else "CA3" for i in range(2))
         metadata["replay_sidecar"] = sidecar
-    elif tag != "echoChamber_H5_v5":
+    elif tag not in {"echoChamber_H5_v5", "echoChamber_H5_v6"}:
         roles = tuple("CA3" if "ca3" in label.casefold() else "Cortex" if any(k in label.casefold() for k in ("ctx", "cortex", "ec")) else "unknown" for label in labels)
         ctx_index = next((i for i, role in enumerate(roles) if role == "Cortex"), -1)
     _validate_roles(roles)
@@ -196,16 +197,15 @@ def _load_legacy(f: h5py.File, path: Path) -> ReplayData:
         metadata["gaps"] = gaps
     metadata["segments"] = [segment.__dict__ for segment in segments]
     metadata.update({"legacy_format_tag": tag, "first_ai_sample_index": first})
-    if tag != "echoChamber_H5_v5":
+    if tag not in {"echoChamber_H5_v5", "echoChamber_H5_v6"}:
         metadata.update({"legacy_amplifier_gain": gains,
                          "calibration_note": "legacy stored volts converted using recorded amplifier_gain"})
     return ReplayData(mv, fs, labels, roles, ctx_index, metadata, raw, segments)
 
 
 def _validate_roles(roles: tuple[str, ...]) -> None:
-    normalized = tuple(role.casefold() for role in roles)
-    if len(roles) != 2 or normalized.count("ca3") != 1 or normalized.count("cortex") != 1:
-        raise ValueError("replay requires exactly one CA3 role and one Cortex role")
+    if len(roles) != 2 or any(not str(role).strip() for role in roles):
+        raise ValueError("replay requires exactly two non-empty channel roles")
 
 
 def _sha256_file(path: Path) -> str:

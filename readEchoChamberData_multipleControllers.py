@@ -105,7 +105,7 @@ def plot_recording(
     indices = display_indices(time.size, max_points)
     plot_time = time[indices]
     plot_data = window[:, indices]
-    ca3, cortex, mode_row, ao_row = required_display_rows(
+    input_1, input_2, mode_row, ao_row = required_display_rows(
         recording.rows, recording.metadata.get("channel_roles", ()),
         recording.metadata.get("channel_labels", ()),
         recording.metadata.get("channel_regions", ()),
@@ -113,12 +113,11 @@ def plot_recording(
     figure, axes = plt.subplots(4, 1, sharex=True, figsize=(15, 10), squeeze=False)
     axes_1d = axes[:, 0]
 
-    for axis, role, (row_index, unit), region in zip(
-        axes_1d[:2], ("CA3", "Cortex"), (ca3[0], cortex[0]), (ca3[1], cortex[1])
+    for axis, (row_index, unit), name in zip(
+        axes_1d[:2], (input_1[0], input_2[0]), (input_1[1], input_2[1])
     ):
         axis.plot(plot_time, plot_data[row_index], linewidth=0.8)
-        axis.set_title(f"{region} ({role})" if region != role else role,
-                       loc="left", fontsize=10, fontweight="bold")
+        axis.set_title(name, loc="left", fontsize=10, fontweight="bold")
         axis.set_ylabel(unit)
         axis.grid(True, alpha=0.25)
 

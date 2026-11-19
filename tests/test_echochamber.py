@@ -84,7 +84,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
             loaded = load_recording(path)
             self.assertEqual(
                 loaded.rows,
-                ("ai_sample_index", "CA3_electrode_mV", "Cortex_electrode_mV",
+                ("ai_sample_index", "AI0_electrode_mV", "AI1_electrode_mV",
                  "safe_ao_command_V", "mode"),
             )
             np.testing.assert_allclose(loaded.data[1, :config.chunk_size], 100.0)
@@ -189,7 +189,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 self.assertEqual(result["signals/ai_raw_V"].shape[1], config.chunk_size * 2)
                 self.assertEqual(int(result.attrs["committed_samples"]), config.chunk_size * 2)
 
-    def test_v5_plot_resolves_cortex_role_without_renaming_ec_region(self) -> None:
+    def test_plot_uses_user_channel_names(self) -> None:
         import matplotlib
         matplotlib.use("Agg", force=True)
         with tempfile.TemporaryDirectory() as directory:
@@ -202,14 +202,14 @@ class EchoChamberRecorderTests(unittest.TestCase):
             recorder.close()
 
             loaded = load_recording(path)
-            self.assertEqual(loaded.metadata["channel_roles"], ["Cortex", "CA3"])
+            self.assertEqual(loaded.metadata["channel_roles"], ["input_1", "input_2"])
             self.assertEqual(loaded.metadata["channel_regions"], ["EC", "CA3"])
-            ca3, cortex, _, _ = required_display_rows(
+            first, second, _, _ = required_display_rows(
                 loaded.rows, loaded.metadata["channel_roles"], loaded.metadata["channel_labels"],
                 loaded.metadata["channel_regions"],
             )
-            self.assertEqual(ca3[0][0], loaded.rows.index("CA3_electrode_mV"))
-            self.assertEqual(cortex[0][0], loaded.rows.index("EC_electrode_mV"))
+            self.assertEqual(first[0][0], loaded.rows.index("EC_electrode_mV"))
+            self.assertEqual(second[0][0], loaded.rows.index("CA3_electrode_mV"))
             output = Path(directory) / "ec-role.png"
             plot_recording(loaded, save=output, show=False)
             self.assertTrue(output.is_file())
@@ -229,7 +229,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
                            for value in recording["signals/electrode_mV"].attrs["channel_regions"]]
                 self.assertEqual(regions, ["Cortex", "CA3"])
 
-    def test_cortex_mapping_websocket_updates_next_recording(self) -> None:
+    def test_channel_names_websocket_update_next_recording(self) -> None:
         class OneCommandSocket:
             def __init__(self, payload):
                 self.payload = payload
@@ -251,13 +251,24 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 input_mapping_locked=False,
             )
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
-            socket = OneCommandSocket(json.dumps({"command": "set_cortex_channel", "channel": "ai0"}))
+            socket = OneCommandSocket(json.dumps({"command": "set_channel_labels", "labels": ["Input A", "Input B"]}))
             asyncio.run(app.websocket_handler(socket, state, recorder, app.UiHub(1), asyncio.Event(), config))
             result = json.loads(socket.sent[0])
             self.assertTrue(result["ok"])
-            self.assertEqual(state.snapshot().electrode_labels, ("Cortex", "CA3"))
-            self.assertEqual(state.snapshot().ctx_index, 0)
-            self.assertEqual(recorder.config.electrode_labels, ("Cortex", "CA3"))
+            self.assertEqual(state.snapshot().electrode_labels, ("Input A", "Input B"))
+            self.assertEqual(state.snapshot().ctx_index, 1)
+            self.assertEqual(recorder.config.electrode_labels, ("Input A", "Input B"))
+
+            blank_socket = OneCommandSocket(json.dumps(
+                {"command": "set_channel_labels", "labels": ["", "  "]}
+            ))
+            asyncio.run(app.websocket_handler(
+                blank_socket, state, recorder, app.UiHub(1), asyncio.Event(), config
+            ))
+            blank_result = json.loads(blank_socket.sent[0])
+            self.assertTrue(blank_result["ok"])
+            self.assertEqual(state.snapshot().electrode_labels, ("AI0", "AI1"))
+            self.assertEqual(recorder.config.electrode_labels, ("AI0", "AI1"))
 
             path = recorder.start("mapping-unchanged")
             recorder.stop_recording()
@@ -267,8 +278,8 @@ class EchoChamberRecorderTests(unittest.TestCase):
                           for value in recording["signals/electrode_mV"].attrs["channel_labels"]]
                 regions = [value.decode() if isinstance(value, bytes) else str(value)
                            for value in recording["signals/electrode_mV"].attrs["channel_regions"]]
-                self.assertEqual(labels, ["Cortex", "CA3"])
-                self.assertEqual(regions, ["Cortex", "CA3"])
+                self.assertEqual(labels, ["AI0", "AI1"])
+                self.assertEqual(regions, ["AI0", "AI1"])
 
     def test_action_stages_are_sparse_but_keep_pulse_and_drain_lifecycle(self) -> None:
         from controllers import PulseEvent

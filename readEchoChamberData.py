@@ -224,13 +224,20 @@ def required_display_rows(
     rows: Sequence[str], channel_roles: Sequence[str] = (), channel_labels: Sequence[str] = (),
     channel_regions: Sequence[str] = (),
 ) -> tuple[tuple[tuple[int, str], str], tuple[tuple[int, str], str], int, int]:
-    """Resolve the four traces in the standard recording view."""
-    ca3 = preferred_role_lfp_row(rows, "CA3", channel_roles, channel_labels, channel_regions)
-    cortex = preferred_role_lfp_row(rows, "Cortex", channel_roles, channel_labels, channel_regions)
+    """Resolve both recorded inputs plus mode and AO without biological assumptions."""
+    inputs: list[tuple[tuple[int, str], str]] = []
+    if len(channel_labels) == 2:
+        for label in channel_labels:
+            inputs.append((preferred_lfp_row(rows, str(label)), str(label)))
+    else:
+        inputs = [
+            preferred_role_lfp_row(rows, "CA3", channel_roles, channel_labels, channel_regions),
+            preferred_role_lfp_row(rows, "Cortex", channel_roles, channel_labels, channel_regions),
+        ]
     missing = [name for name in ("mode", "safe_ao_command_V") if name not in rows]
     if missing:
         raise ValueError(f"recording is missing required row(s): {', '.join(missing)}")
-    return ca3, cortex, rows.index("mode"), rows.index("safe_ao_command_V")
+    return inputs[0], inputs[1], rows.index("mode"), rows.index("safe_ao_command_V")
 
 
 def plot_recording(
@@ -251,19 +258,18 @@ def plot_recording(
     indices = display_indices(time.size, max_points)
     plot_time = time[indices]
     plot_data = window[:, indices]
-    ca3, cortex, mode_row, ao_row = required_display_rows(
+    input_1, input_2, mode_row, ao_row = required_display_rows(
         recording.rows, recording.metadata.get("channel_roles", ()),
         recording.metadata.get("channel_labels", ()), recording.metadata.get("channel_regions", ()),
     )
     figure, axes = plt.subplots(4, 1, sharex=True, figsize=(14, 10), squeeze=False)
     axes_1d = axes[:, 0]
 
-    for axis, role, (row_index, unit), region in zip(
-        axes_1d[:2], ("CA3", "Cortex"), (ca3[0], cortex[0]), (ca3[1], cortex[1])
+    for axis, (row_index, unit), name in zip(
+        axes_1d[:2], (input_1[0], input_2[0]), (input_1[1], input_2[1])
     ):
         axis.plot(plot_time, plot_data[row_index], linewidth=0.8)
-        axis.set_title(f"{region} ({role})" if region != role else role,
-                       loc="left", fontsize=10, fontweight="bold")
+        axis.set_title(name, loc="left", fontsize=10, fontweight="bold")
         axis.set_ylabel(unit)
         axis.grid(True, alpha=0.25)
 

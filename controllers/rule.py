@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from .calibration import CausalEnvelope
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult, ca3_channel_index
+from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
 
 
 class RuleController:
@@ -11,7 +11,8 @@ class RuleController:
     name = "rule"
 
     def __init__(self, sample_rate_hz: float, *, upper_z: float = 3.0, lower_z: float = 1.5,
-                 band_hz: tuple[float, float] = (100.0, 250.0), envelope: CausalEnvelope | None = None):
+                 band_hz: tuple[float, float] = (100.0, 250.0), analysis_channel: int = 0,
+                 envelope: CausalEnvelope | None = None):
         if not np.isfinite(upper_z) or not np.isfinite(lower_z):
             raise ValueError("rule thresholds must be finite")
         if lower_z < 0 or upper_z <= lower_z:
@@ -20,6 +21,9 @@ class RuleController:
         if self.envelope.fs != float(sample_rate_hz):
             raise ValueError("provided envelope sample rate does not match rule sample rate")
         self.upper_z, self.lower_z = float(upper_z), float(lower_z)
+        if analysis_channel not in (0, 1):
+            raise ValueError("analysis_channel must be 0 or 1")
+        self.analysis_channel = int(analysis_channel)
         self._armed = True
         self._last_generation: int | None = None
 
@@ -37,7 +41,7 @@ class RuleController:
             raise ValueError("samples must have shape (channels, samples), matching roles")
         if data.sample_rate_hz != self.envelope.fs or data.validity_mask.size != data.samples_mv.shape[1]:
             raise ValueError("input sample rate or validity mask does not match the configured feature")
-        channel = ca3_channel_index(data.roles)
+        channel = self.analysis_channel
         source = (data.region, channel, data.channel_labels[channel], data.roles[channel], float(data.sample_rate_hz))
         stim = np.zeros(data.samples_mv.shape[1], dtype=bool) if data.stimulated_mask is None else np.asarray(data.stimulated_mask, bool)
         selected = np.asarray(data.samples_mv[channel], dtype=np.float64)

@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from .calibration import CausalEnvelope
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult, ca3_channel_index
+from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
 
 
 class PIDController:
@@ -13,7 +13,8 @@ class PIDController:
     def __init__(self, sample_rate_hz: float, *, kp: float = 0.0, ki: float = 0.0, kd: float = 0.0,
                  target_z: float = 0.0, direction: float = 1.0, max_rate_hz: float = 2.0,
                  update_ms: float = 5.0, derivative_tau_s: float = 0.020,
-                 band_hz: tuple[float, float] = (100.0, 250.0), envelope: CausalEnvelope | None = None):
+                 band_hz: tuple[float, float] = (100.0, 250.0), analysis_channel: int = 0,
+                 envelope: CausalEnvelope | None = None):
         numeric = (sample_rate_hz, kp, ki, kd, target_z, direction, max_rate_hz,
                    update_ms, derivative_tau_s)
         if not all(np.isfinite(value) for value in numeric):
@@ -34,6 +35,9 @@ class PIDController:
             raise ValueError("provided envelope sample rate does not match PID sample rate")
         self.kp, self.ki, self.kd = float(kp), float(ki), float(kd)
         self.target_z, self.direction, self.max_rate_hz = float(target_z), float(direction), float(max_rate_hz)
+        if analysis_channel not in (0, 1):
+            raise ValueError("analysis_channel must be 0 or 1")
+        self.analysis_channel = int(analysis_channel)
         self.update_samples = int(round(update_sample_count))
         self.dt = self.update_samples / sample_rate_hz
         self.derivative_alpha = self.dt / (derivative_tau_s + self.dt)
@@ -73,7 +77,7 @@ class PIDController:
             raise ValueError("samples must have shape (channels, samples), matching roles")
         if data.sample_rate_hz != self.envelope.fs or data.validity_mask.size != data.samples_mv.shape[1]:
             raise ValueError("input sample rate or validity mask does not match the configured feature")
-        channel = ca3_channel_index(data.roles)
+        channel = self.analysis_channel
         source = (data.region, channel, data.channel_labels[channel], data.roles[channel], float(data.sample_rate_hz))
         stim = np.zeros(data.samples_mv.shape[1], dtype=bool) if data.stimulated_mask is None else np.asarray(data.stimulated_mask, bool)
         selected = np.asarray(data.samples_mv[channel], dtype=np.float64)
