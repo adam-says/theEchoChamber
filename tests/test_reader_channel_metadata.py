@@ -22,7 +22,7 @@ def make_calibrated_recording(path: Path, *, format_tag: str,
             committed_samples=3,
             sample_rate_hz=20_000.0,
             first_ai_sample_index=0,
-            metadata_json=json.dumps({"configuration": {"sample_rate": 20_000.0, "ctx_index": 1}}),
+            metadata_json=json.dumps({"configuration": {"sample_rate": 20_000.0, "analysis_channel_index": 1}}),
         )
         signals = recording.create_group("signals")
         electrode = signals.create_dataset(
@@ -47,12 +47,12 @@ def test_v5_requires_explicit_channel_roles_and_regions(tmp_path: Path) -> None:
         load_recording(path)
 
 
-def test_v4_without_channel_metadata_keeps_legacy_context_fallback(tmp_path: Path) -> None:
+def test_v4_without_channel_metadata_uses_generic_input_roles(tmp_path: Path) -> None:
     path = make_calibrated_recording(tmp_path / "legacy-v4.h5", format_tag="echoChamber_H5_v4")
 
     loaded = load_recording(path)
 
-    assert loaded.metadata["channel_roles"] == ["CA3", "Cortex"]
+    assert loaded.metadata["channel_roles"] == ["input_1", "input_2"]
     assert loaded.metadata["channel_regions"] == ["CA3", "EC"]
     assert loaded.data[1:3].tolist() == [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 

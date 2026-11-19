@@ -6,10 +6,11 @@ from controllers import (ActuatorFeedback, ControllerAction, ControllerInput, Ca
 from esn_bridge import EchoChamberEsnBridge
 
 
-def make_input(x, start, fs, *, valid=None, generation=1, feedback=None, ctx_index=0):
+def make_input(x, start, fs, *, valid=None, generation=1, feedback=None,
+               analysis_channel_index=0):
     x = np.asarray(x, dtype=float)
     n = x.size
-    return ControllerInput(np.vstack((x, np.zeros(n))), start, fs, ctx_index,
+    return ControllerInput(np.vstack((x, np.zeros(n))), start, fs, analysis_channel_index,
         np.ones(n, dtype=bool) if valid is None else np.asarray(valid, dtype=bool),
         np.zeros(n, dtype=bool), ("CA3", "EC"), ("CA3", "EC"), start + n - 1,
         "CA3", generation, feedback)
@@ -209,7 +210,7 @@ def test_pid_holds_integral_and_rate_and_reseeds_derivative_during_feature_guard
     pid.rate = .8; pid.integral = .25; pid.derivative = 2.0; pid.previous_z = 1.0
     stim = np.ones(5, bool)
     inp = make_input(np.full(5, .1), 0, fs)
-    inp = ControllerInput(inp.samples_mv, 0, fs, inp.ctx_index, inp.validity_mask, stim,
+    inp = ControllerInput(inp.samples_mv, 0, fs, inp.analysis_channel_index, inp.validity_mask, stim,
         inp.channel_labels, inp.roles, 4, inp.region, inp.generation)
     first = pid.step(inp)
     assert first.diagnostics.feature_recovery_remaining_samples == pid.envelope.feature_recovery_samples
@@ -322,7 +323,7 @@ def test_source_key_includes_channel_identity_and_calibration_block_is_not_contr
     c.envelope.baseline = (.1, .02)
     c._source = ("CA3", 0, "adc-0", "CA3", float(fs))
     data = make_input(np.ones(100), 0, fs)
-    changed = ControllerInput(data.samples_mv, data.first_sample_index, fs, data.ctx_index,
+    changed = ControllerInput(data.samples_mv, data.first_sample_index, fs, data.analysis_channel_index,
         data.validity_mask, data.stimulated_mask, ("changed-adc", "EC"), data.roles,
         data.latest_sample_index, data.region, data.generation)
     result = c.step(changed)

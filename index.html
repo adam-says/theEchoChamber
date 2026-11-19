@@ -112,7 +112,7 @@
         }
 
         .controls {
-            width: 250px;
+            width: 300px;
             background: var(--surface);
             padding: 1rem;
             border-radius: 8px;
@@ -151,9 +151,7 @@
         }
 
         .controls,
-        #rule-settings,
-        #pid-settings,
-        #band-settings {
+        #controller-parameter-fields {
             min-width: 0;
         }
 
@@ -388,8 +386,14 @@
             <div class="controls-group">
                 <label>Input channel names</label>
                 <div class="numeric-fields">
-                    <div class="numeric-field"><label for="channel-name-0">AI0 name</label><input id="channel-name-0" type="text" maxlength="64" placeholder="AI0"></div>
-                    <div class="numeric-field"><label for="channel-name-1">AI1 name</label><input id="channel-name-1" type="text" maxlength="64" placeholder="AI1"></div>
+                    <div class="numeric-field">
+                        <label for="channel-name-0">AI0 name</label>
+                        <input id="channel-name-0" type="text" maxlength="64" placeholder="AI0">
+                    </div>
+                    <div class="numeric-field">
+                        <label for="channel-name-1">AI1 name</label>
+                        <input id="channel-name-1" type="text" maxlength="64" placeholder="AI1">
+                    </div>
                 </div>
                 <button id="apply-channel-names" onclick="applyChannelNames()">Apply channel names</button>
                 <div class="filename-hint">Names are used in plot titles and recording metadata.</div>
@@ -405,68 +409,9 @@
                 <label for="controller-select">Controller</label>
                 <select id="controller-select" onchange="setController()">
                     <option value="none">No controller</option>
-                    <option value="rule">Rule-based</option>
-                    <option value="pid">PID</option>
-                    <option value="esn">ESN</option>
                 </select>
                 <div id="controller-status" class="controller-status">No controller selected.</div>
-                <div id="analysis-channel-settings" style="display:none">
-                    <label for="analysis-channel">Analysis channel</label>
-                    <select id="analysis-channel">
-                        <option value="0">AI0</option>
-                        <option value="1">AI1</option>
-                    </select>
-                </div>
-                <div id="rule-settings" style="display:none">
-                    <label>Rule envelope thresholds (SD)</label>
-                    <div class="numeric-fields">
-                        <div class="numeric-field">
-                            <label for="rule-lower">Lower SD</label>
-                            <input id="rule-lower" type="number" min="0" max="20" step="0.1" value="1.5" aria-label="Rule lower threshold">
-                        </div>
-                        <div class="numeric-field">
-                            <label for="rule-upper">Upper SD</label>
-                            <input id="rule-upper" type="number" min="0.1" max="20" step="0.1" value="3" aria-label="Rule upper threshold">
-                        </div>
-                    </div>
-                </div>
-                <div id="pid-settings" style="display:none">
-                    <label>PID gains and target z</label>
-                    <div class="numeric-fields">
-                        <div class="numeric-field">
-                            <label for="pid-kp">Kp</label>
-                            <input id="pid-kp" type="number" min="0" step="0.01" value="0" aria-label="Kp">
-                        </div>
-                        <div class="numeric-field">
-                            <label for="pid-ki">Ki</label>
-                            <input id="pid-ki" type="number" min="0" step="0.01" value="0" aria-label="Ki">
-                        </div>
-                        <div class="numeric-field">
-                            <label for="pid-kd">Kd</label>
-                            <input id="pid-kd" type="number" min="0" step="0.01" value="0" aria-label="Kd">
-                        </div>
-                        <div class="numeric-field">
-                            <label for="pid-target">Target z</label>
-                            <input id="pid-target" type="number" step="0.1" value="0" aria-label="PID target z">
-                        </div>
-                    </div>
-                </div>
-                <div id="esn-settings" style="display:none">
-                    <label>ESN pulse detection</label>
-                    <div class="numeric-fields">
-                        <div class="numeric-field"><label for="pulse-threshold">Threshold (SD)</label><input id="pulse-threshold" type="number" min="0.1" max="20" step="0.1" value="3.0"></div>
-                        <div class="numeric-field"><label for="pulse-window">Baseline (s)</label><input id="pulse-window" type="number" min="1" max="120" step="1" value="10"></div>
-                    </div>
-                    <label for="pulse-polarity">Detection polarity</label>
-                    <select id="pulse-polarity"><option value="absolute">Absolute (±)</option><option value="positive">Positive</option><option value="negative">Negative</option></select>
-                </div>
-                <div id="band-settings" style="display:none">
-                    <label>Analysis filter band (Hz)</label>
-                    <div style="display:flex; gap:.4rem;">
-                        <input id="band-low" type="number" min="1" max="9999" value="100" aria-label="Band low Hz">
-                        <input id="band-high" type="number" min="2" max="10000" value="250" aria-label="Band high Hz">
-                    </div>
-                </div>
+                <div id="controller-parameter-fields"></div>
                 <button id="apply-controller-settings" style="display:none" onclick="applyControllerSettings()">Apply controller settings</button>
             </div>
             <div id="closed-loop-output-section" class="controls-group" style="display:none">
@@ -516,13 +461,14 @@
                     <div class="numeric-field"><label for="hardware-ai1">Input 2</label><select id="hardware-ai1"></select></div>
                     <div class="numeric-field"><label for="hardware-ao0">Trigger output</label><select id="hardware-ao0"></select></div>
                 </div>
+                <button id="apply-hardware" onclick="applyHardwareSettings()">Apply hardware mapping</button>
                 <label>Amplifier output gain (mV/mV)</label>
                 <div class="numeric-fields">
                     <div class="numeric-field"><label for="hardware-gain0">Input 1 gain</label><input id="hardware-gain0" type="number" min="0.000001" step="any" value="10"></div>
                     <div class="numeric-field"><label for="hardware-gain1">Input 2 gain</label><input id="hardware-gain1" type="number" min="0.000001" step="any" value="10"></div>
                 </div>
-                <button id="apply-hardware" onclick="applyHardwareSettings()">Apply hardware mapping</button>
-                <div class="filename-hint">Electrode mV = acquired V × 1000 / gain. Hardware mapping and gains are fixed after acquisition starts.</div>
+                <button id="apply-gains" onclick="applyAmplifierGains()">Apply amplifier gains</button>
+                <div class="filename-hint">Hardware settings can change whenever recording is off. Applying a change disarms output and returns to open-loop.</div>
             </div>
         </div>
     </div>
@@ -627,6 +573,8 @@
         let controllerReady = false;
         let controllerCalibrated = false;
         let controllerSettings = {};
+        let controllerCatalog = new Map();
+        let renderedControllerId = null;
         let editableFieldsInitialized = false;
         let controllerDiagnostics = {};
         let stimGain = 0.0;
@@ -745,9 +693,12 @@
                     currentFault = msg.fault || null;
                     if (Array.isArray(msg.channels) && msg.channels.length === 2) {
                         channelNames = [String(msg.channels[0]), String(msg.channels[1])];
-                        const analysisSelect = document.getElementById('analysis-channel');
-                        analysisSelect.options[0].textContent = channelNames[0];
-                        analysisSelect.options[1].textContent = channelNames[1];
+                        document.querySelectorAll('[data-controller-kind="channel"]').forEach(select => {
+                            if (select.options.length === 2) {
+                                select.options[0].textContent = channelNames[0];
+                                select.options[1].textContent = channelNames[1];
+                            }
+                        });
                         const aiUnit = msg.ai_unit || "mV";
                         uplotAi0.root.querySelector('.u-title').textContent = `${msg.channels[0]} (AI0) — ${aiUnit}`;
                         uplotAi1.root.querySelector('.u-title').textContent = `${msg.channels[1]} (AI1) — ${aiUnit}`;
@@ -758,6 +709,7 @@
                         populateHardwareFields();
                     }
                     if (Array.isArray(msg.controller_catalog)) {
+                        controllerCatalog = new Map(msg.controller_catalog.map(spec => [spec.controller_id, spec]));
                         const controllerSelect = document.getElementById('controller-select');
                         replaceOptions(controllerSelect, msg.controller_catalog.map(spec => ({
                             value: spec.controller_id, label: spec.display_name
@@ -876,23 +828,60 @@
             };
         }
 
+        function controllerParameterValue(parameter) {
+            if (Object.prototype.hasOwnProperty.call(controllerSettings, parameter.key)) {
+                return controllerSettings[parameter.key];
+            }
+            const runtimeValues = { analysis_channel: analysisChannelIndex,
+                pulse_threshold_std: pulseThresholdStd, pulse_window_sec: pulseWindowSec,
+                pulse_polarity: pulsePolarity };
+            return Object.prototype.hasOwnProperty.call(runtimeValues, parameter.key)
+                ? runtimeValues[parameter.key] : parameter.default;
+        }
+
         function populateControllerFields() {
-            if (controllerSettings.band_hz) {
-                document.getElementById('band-low').value = controllerSettings.band_hz[0];
-                document.getElementById('band-high').value = controllerSettings.band_hz[1];
+            const container = document.getElementById('controller-parameter-fields');
+            const spec = controllerCatalog.get(controllerId);
+            if (!container || !spec) return;
+            container.replaceChildren();
+            for (const parameter of (spec.parameters || [])) {
+                const wrapper = document.createElement('div');
+                wrapper.className = 'numeric-field';
+                const label = document.createElement('label');
+                label.textContent = parameter.label;
+                wrapper.appendChild(label);
+                const value = controllerParameterValue(parameter);
+                if (parameter.kind === 'number_pair') {
+                    const pair = document.createElement('div'); pair.className = 'numeric-fields';
+                    [0, 1].forEach(index => {
+                        const input = document.createElement('input'); input.type = 'number';
+                        input.value = value[index]; input.dataset.controllerParameter = parameter.key;
+                        input.dataset.pairIndex = String(index);
+                        if (parameter.minimum !== undefined) input.min = parameter.minimum;
+                        if (parameter.maximum !== undefined) input.max = parameter.maximum;
+                        if (parameter.step !== undefined) input.step = parameter.step;
+                        pair.appendChild(input);
+                    });
+                    wrapper.appendChild(pair);
+                } else if (parameter.kind === 'channel' || parameter.kind === 'choice') {
+                    const select = document.createElement('select');
+                    select.dataset.controllerParameter = parameter.key;
+                    select.dataset.controllerKind = parameter.kind;
+                    const choices = parameter.kind === 'channel' ? [0, 1] : (parameter.choices || []);
+                    replaceOptions(select, choices.map(choice => ({ value: String(choice),
+                        label: parameter.kind === 'channel' ? channelNames[Number(choice)] : String(choice) })), String(value));
+                    wrapper.appendChild(select);
+                } else {
+                    const input = document.createElement('input'); input.type = 'number';
+                    input.value = value; input.dataset.controllerParameter = parameter.key;
+                    if (parameter.minimum !== undefined) input.min = parameter.minimum;
+                    if (parameter.maximum !== undefined) input.max = parameter.maximum;
+                    if (parameter.step !== undefined) input.step = parameter.step;
+                    wrapper.appendChild(input);
+                }
+                container.appendChild(wrapper);
             }
-            if (Number.isInteger(controllerSettings.analysis_channel)) {
-                document.getElementById('analysis-channel').value = String(controllerSettings.analysis_channel);
-            }
-            if (controllerId === 'rule') {
-                document.getElementById('rule-lower').value = controllerSettings.lower_z ?? 1.5;
-                document.getElementById('rule-upper').value = controllerSettings.upper_z ?? 3;
-            } else if (controllerId === 'pid') {
-                document.getElementById('pid-kp').value = controllerSettings.kp ?? 0;
-                document.getElementById('pid-ki').value = controllerSettings.ki ?? 0;
-                document.getElementById('pid-kd').value = controllerSettings.kd ?? 0;
-                document.getElementById('pid-target').value = controllerSettings.target_z ?? 0;
-            }
+            renderedControllerId = controllerId;
         }
 
         function replaceOptions(select, values, selected) {
@@ -935,27 +924,14 @@
                 document.getElementById('hardware-gain0').value = hardwareState.amplifier_gain[0];
                 document.getElementById('hardware-gain1').value = hardwareState.amplifier_gain[1];
             }
-            const nativeNames = selectedNativeChannelNames();
-            [0, 1].forEach(index => {
-                const field = document.getElementById(`channel-name-${index}`);
-                if (field) field.placeholder = nativeNames[index];
-            });
         }
 
         document.getElementById('hardware-device').addEventListener('change', populateHardwareChannels);
 
         function initializeEditableFields() {
             document.getElementById('controller-select').value = controllerId;
-            const nativeNames = selectedNativeChannelNames();
-            [0, 1].forEach(index => {
-                const field = document.getElementById(`channel-name-${index}`);
-                field.placeholder = nativeNames[index];
-                field.value = channelNames[index] === nativeNames[index] ? '' : channelNames[index];
-            });
-            document.getElementById('analysis-channel').value = String(analysisChannelIndex);
-            document.getElementById('pulse-threshold').value = pulseThresholdStd;
-            document.getElementById('pulse-window').value = pulseWindowSec;
-            document.getElementById('pulse-polarity').value = pulsePolarity;
+            document.getElementById('channel-name-0').value = channelNames[0];
+            document.getElementById('channel-name-1').value = channelNames[1];
             const triggerAmplitude = document.getElementById('trigger-amplitude');
             triggerAmplitude.max = maxPulseAmplitudeV;
             triggerAmplitude.value = stimGain;
@@ -971,20 +947,12 @@
             let btnRec = document.getElementById('btn-rec');
             let btnAcq = document.getElementById('btn-acq');
             let btnArm = document.getElementById('btn-arm');
-            let pulseThreshold = document.getElementById('pulse-threshold');
-            let pulseWindow = document.getElementById('pulse-window');
             let channelName0 = document.getElementById('channel-name-0');
             let channelName1 = document.getElementById('channel-name-1');
             let recordingFilename = document.getElementById('recording-filename');
-            let pulsePolaritySelect = document.getElementById('pulse-polarity');
             let faultPanel = document.getElementById('fault-panel');
             let controllerSelect = document.getElementById('controller-select');
             let controllerStatus = document.getElementById('controller-status');
-            let ruleSettings = document.getElementById('rule-settings');
-            let pidSettings = document.getElementById('pid-settings');
-            let esnSettings = document.getElementById('esn-settings');
-            let bandSettings = document.getElementById('band-settings');
-            let analysisChannelSettings = document.getElementById('analysis-channel-settings');
             let applySettings = document.getElementById('apply-controller-settings');
             let armStatus = document.getElementById('arm-status');
             let controllerSection = document.getElementById('closed-loop-controller-section');
@@ -995,19 +963,16 @@
             if (controllerSection) controllerSection.style.display = currentMode === 'closed-loop' ? 'flex' : 'none';
             if (outputSection) outputSection.style.display = currentMode === 'closed-loop' ? 'flex' : 'none';
 
-            if (ruleSettings) ruleSettings.style.display = controllerId === 'rule' ? 'block' : 'none';
-            if (pidSettings) pidSettings.style.display = controllerId === 'pid' ? 'block' : 'none';
-            if (esnSettings) esnSettings.style.display = controllerId === 'esn' ? 'block' : 'none';
-            if (bandSettings) bandSettings.style.display = ['rule', 'pid'].includes(controllerId) ? 'block' : 'none';
-            if (analysisChannelSettings) analysisChannelSettings.style.display = controllerId === 'none' ? 'none' : 'block';
-            if (applySettings) applySettings.style.display = controllerId === 'none' ? 'none' : 'block';
+            const selectedSpec = controllerCatalog.get(controllerId);
+            if (renderedControllerId !== controllerId) populateControllerFields();
+            if (applySettings) applySettings.style.display = selectedSpec?.parameters?.length ? 'block' : 'none';
             if (controllerStatus) {
                 controllerStatus.textContent = currentFault ? `Fault · ${currentFault}` :
                     controllerId === 'none' ? 'No controller · preview and output disabled' :
                     !controllerReady ? `${controllerId.toUpperCase()} unavailable` :
                     transitionPending ? 'Output drain in progress' :
                     isArmed ? 'Output armed' :
-                    controllerId === 'esn' ? 'ESN available' :
+                    !selectedSpec?.requires_calibration ? 'Controller available · ready to arm' :
                     controllerCalibrated ? 'Baseline calibrated · ready to arm' :
                     isAcquiring && currentMode === 'closed-loop'
                         ? 'Calibrating baseline · output disabled'
@@ -1030,7 +995,7 @@
                 else if (!isAcquiring) armReason = 'Start acquisition before arming.';
                 else if (currentMode !== 'closed-loop') armReason = 'Enter closed-loop to preview the controller.';
                 else if (!controllerReady) armReason = 'The selected controller is unavailable.';
-                else if ((controllerId === 'rule' || controllerId === 'pid') && !controllerCalibrated) armReason = 'Waiting for baseline calibration.';
+                else if (selectedSpec?.requires_calibration && !controllerCalibrated) armReason = 'Waiting for baseline calibration.';
                 else if (transitionPending) armReason = 'Waiting for the output transition to finish.';
                 else if (stimMode === 'off' || stimGain <= 0) armReason = 'Set a non-zero trigger level in Advanced settings.';
                 btnArm.textContent = isArmed ? 'Disarm Output' : 'Arm Output';
@@ -1047,12 +1012,13 @@
             const applyNames = document.getElementById('apply-channel-names');
             if (applyNames) applyNames.disabled = isRecording;
             if (recordingFilename) recordingFilename.disabled = isRecording;
-            ['hardware-device','hardware-ai0','hardware-ai1','hardware-ao0','hardware-gain0','hardware-gain1','apply-hardware'].forEach(id => {
-                const el = document.getElementById(id); if (el) el.disabled = inputMappingLocked || isAcquiring || isRecording;
+            ['hardware-device','hardware-ai0','hardware-ai1','hardware-ao0','apply-hardware',
+             'hardware-gain0','hardware-gain1','apply-gains'].forEach(id => {
+                const el = document.getElementById(id); if (el) el.disabled = isRecording;
             });
             const locked = isArmed;
             if (controllerSelect) controllerSelect.disabled = locked;
-            document.querySelectorAll('#rule-settings input, #pid-settings input, #esn-settings input, #esn-settings select, #band-settings input, #analysis-channel-settings select').forEach(el => el.disabled = locked);
+            document.querySelectorAll('#controller-parameter-fields input, #controller-parameter-fields select').forEach(el => el.disabled = locked);
             if (applySettings) applySettings.disabled = locked;
             ['trigger-amplitude','trigger-duration','trigger-polarity','trigger-refractory','apply-output-settings'].forEach(id => {
                 const el = document.getElementById(id); if (el) el.disabled = locked;
@@ -1084,25 +1050,33 @@
         }
 
         function applyControllerSettings() {
-            const band_hz = [Number(document.getElementById('band-low').value), Number(document.getElementById('band-high').value)];
-            const analysis_channel = Number(document.getElementById('analysis-channel').value);
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ command: 'set_analysis_channel', index: analysis_channel }));
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            const spec = controllerCatalog.get(controllerId);
+            if (!spec) return;
+            const settings = {};
+            for (const parameter of (spec.parameters || [])) {
+                const fields = [...document.querySelectorAll(`[data-controller-parameter="${parameter.key}"]`)];
+                if (!fields.length) continue;
+                const value = parameter.kind === 'number_pair'
+                    ? fields.sort((a, b) => Number(a.dataset.pairIndex) - Number(b.dataset.pairIndex)).map(field => Number(field.value))
+                    : parameter.kind === 'number' || parameter.kind === 'channel'
+                        ? Number(fields[0].value) : fields[0].value;
+                if (parameter.key === 'analysis_channel') {
+                    ws.send(JSON.stringify({ command: 'set_analysis_channel', index: value }));
+                    if ((parameter.target || 'constructor') === 'constructor') settings[parameter.key] = value;
+                } else if (parameter.target === 'runtime') {
+                    const runtimeCommands = {
+                        pulse_threshold_std: ['set_pulse_threshold', 'pulse_threshold_std'],
+                        pulse_window_sec: ['set_pulse_window', 'pulse_window_sec'],
+                        pulse_polarity: ['set_pulse_polarity', 'pulse_polarity']
+                    };
+                    const mapping = runtimeCommands[parameter.key];
+                    if (mapping) ws.send(JSON.stringify({ command: mapping[0], [mapping[1]]: value }));
+                } else settings[parameter.key] = value;
             }
-            let settings;
-            if (controllerId === 'rule') {
-                settings = { lower_z: Number(document.getElementById('rule-lower').value), upper_z: Number(document.getElementById('rule-upper').value), band_hz, analysis_channel };
-            } else if (controllerId === 'pid') {
-                settings = { kp: Number(document.getElementById('pid-kp').value), ki: Number(document.getElementById('pid-ki').value), kd: Number(document.getElementById('pid-kd').value), target_z: Number(document.getElementById('pid-target').value), direction: 1, max_rate_hz: 2, update_ms: 5, derivative_tau_s: .02, band_hz, analysis_channel };
-            } else if (controllerId === 'esn') {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ command: 'set_pulse_threshold', pulse_threshold_std: Number(document.getElementById('pulse-threshold').value) }));
-                    ws.send(JSON.stringify({ command: 'set_pulse_window', pulse_window_sec: Number(document.getElementById('pulse-window').value) }));
-                    ws.send(JSON.stringify({ command: 'set_pulse_polarity', pulse_polarity: document.getElementById('pulse-polarity').value }));
-                }
-                return;
-            } else return;
-            if (ws && ws.readyState === WebSocket.OPEN) {
+            const constructorParameters = (spec.parameters || []).filter(
+                parameter => (parameter.target || 'constructor') === 'constructor');
+            if (constructorParameters.length) {
                 ws.send(JSON.stringify({ command: 'set_controller_settings', settings }));
             }
         }
@@ -1136,8 +1110,17 @@
                     command: 'set_hardware',
                     device: document.getElementById('hardware-device').value,
                     ai: [document.getElementById('hardware-ai0').value, document.getElementById('hardware-ai1').value],
-                    ao: document.getElementById('hardware-ao0').value,
-                    amplifier_gain: [Number(document.getElementById('hardware-gain0').value), Number(document.getElementById('hardware-gain1').value)]
+                    ao: document.getElementById('hardware-ao0').value
+                }));
+            }
+        }
+
+        function applyAmplifierGains() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    command: 'set_amplifier_gain',
+                    amplifier_gain: [Number(document.getElementById('hardware-gain0').value),
+                                     Number(document.getElementById('hardware-gain1').value)]
                 }));
             }
         }
@@ -1154,41 +1137,10 @@
             }
         }
 
-        function setPulsePolarity() {
-            const value = document.getElementById('pulse-polarity').value;
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ command: 'set_pulse_polarity', pulse_polarity: value }));
-            }
-        }
-
         function applyChannelNames() {
             const labels = [document.getElementById('channel-name-0').value, document.getElementById('channel-name-1').value];
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ command: 'set_channel_labels', labels }));
-            }
-        }
-
-        function selectedNativeChannelNames() {
-            const fallback = ['AI0', 'AI1'];
-            return [0, 1].map(index => {
-                const selected = document.getElementById(`hardware-ai${index}`)?.value;
-                return selected ? selected.split('/').pop().toUpperCase() : fallback[index];
-            });
-        }
-
-        function setPulseThreshold() {
-            pulseThresholdStd = parseFloat(document.getElementById('pulse-threshold').value);
-            document.getElementById('pulse-threshold-label').textContent = `${pulseThresholdStd.toFixed(1)} SD`;
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ command: 'set_pulse_threshold', pulse_threshold_std: pulseThresholdStd }));
-            }
-        }
-
-        function setPulseWindow() {
-            pulseWindowSec = parseFloat(document.getElementById('pulse-window').value);
-            document.getElementById('pulse-window-label').textContent = `${pulseWindowSec.toFixed(0)} s`;
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ command: 'set_pulse_window', pulse_window_sec: pulseWindowSec }));
             }
         }
 

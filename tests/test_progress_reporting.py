@@ -202,7 +202,7 @@ class HarnessProgressWriterTests(unittest.TestCase):
         self.assertFalse(close_status[0]["owner_alive"])
 
     def test_actual_harness_keeps_recording_but_fails_case_on_progress_write_error(self) -> None:
-        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(benchmark, "write_progress", side_effect=OSError("progress disk failure")):
                 metrics, _environment = run_replay_case(
@@ -244,7 +244,7 @@ class HarnessProgressWriterTests(unittest.TestCase):
         self.assertIn("cannot write URL event", started_writers[0].error or "")
 
     def test_unresolved_ao_owner_leaves_dependencies_open_until_retry(self) -> None:
-        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         entered = threading.Event()
         release = threading.Event()
         with tempfile.TemporaryDirectory() as directory:
@@ -339,7 +339,7 @@ class HarnessProgressWriterTests(unittest.TestCase):
         self.assertIn("did not stop", retry.exception.original_error)
 
     def test_unresolved_ao_without_explicit_recording_dir_retains_temp_path(self) -> None:
-        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         entered = threading.Event()
         release = threading.Event()
         captured: list[_Harness] = []
@@ -490,7 +490,7 @@ class HarnessProgressWriterTests(unittest.TestCase):
         self.assertEqual(code, 1)
 
     def test_run_and_abort_reraising_same_owner_error_does_not_self_chain(self) -> None:
-        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         failure = HarnessOwnerShutdownError(
             "simulated_ao",
             {"owner_alive": True, "error": "AO stop timed out", "stop_timed_out": True},
@@ -565,7 +565,7 @@ class HarnessProgressWriterTests(unittest.TestCase):
         self.assertEqual(harness._recent_core_latencies[-1], (2_049.0, 204_900, 205_000))
 
     def test_short_harness_writes_recent_progress_but_preserves_final_quantiles(self) -> None:
-        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(benchmark.app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         original_finish = _Harness.finish
         observed: list[float] = []
         observed_window: list[tuple[float, int, int]] = []

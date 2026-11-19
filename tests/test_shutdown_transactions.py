@@ -37,7 +37,7 @@ class ShutdownTransactionTests(unittest.IsolatedAsyncioTestCase):
                 self.sent.append(json.loads(message))
 
         state = app.RuntimeState(
-            esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+            esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
             pulse_threshold_std=3.0, pulse_window_sec=10.0,
             controller_ready={"esn": False, "rule": True, "pid": True},
         )
@@ -61,7 +61,7 @@ class ShutdownTransactionTests(unittest.IsolatedAsyncioTestCase):
         join_waiting = threading.Event()
         owner_join_ticks = [0]
         real_to_thread = asyncio.to_thread
-        sample = Path(app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        sample = Path(app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         config = app.AppConfig(
             controller="rule", mock_replay=sample, record_dir=sample.parent,
             open_browser=False, start_paused=False,

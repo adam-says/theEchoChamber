@@ -41,7 +41,7 @@ def verify_one(source: Path, replay_path: Path, expected_sha256: str, chunk_samp
         raise ValueError(f"sample-rate mismatch for {replay_path.name}")
     if replay.channel_labels != ("CA3", "EC") or replay.channel_roles != ("CA3", "Cortex"):
         raise ValueError(f"channel mapping mismatch for {replay_path.name}")
-    if (replay.ctx_index != 1 or replay.metadata["calibration"]["signal_unit"] != "mV"
+    if (replay.analysis_channel_index != 1 or replay.metadata["calibration"]["signal_unit"] != "mV"
             or replay.metadata.get("channel_regions") != ["CA3", "EC"]):
         raise ValueError(f"role or unit mismatch for {replay_path.name}")
     if replay.metadata["source"]["sha256"] != actual_source_sha:

@@ -33,7 +33,7 @@ class EsnController:
             self.bridge.reset()
             action = ControllerAction()
         else:
-            self.bridge.process(data.samples_mv, ctx_index=data.ctx_index, render_legacy=False)
+            self.bridge.process(data.samples_mv, ctx_index=data.analysis_channel_index, render_legacy=False)
             details = self.bridge.detailed_diagnostics()
             if self.bridge.stim_mode == "off":
                 action = ControllerAction()

@@ -114,8 +114,8 @@ class TriggerAndSafetyTests(unittest.TestCase):
         state = app.RuntimeState(
             esn_ready=True,
             start_paused=False,
-            electrode_labels=("CA3", "Cortex"),
-            ctx_index=1,
+            electrode_labels=("AI0", "AI1"),
+            analysis_channel_index=1,
             pulse_threshold_std=3.0,
             pulse_window_sec=10.0,
             controller="esn",

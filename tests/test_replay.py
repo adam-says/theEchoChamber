@@ -21,7 +21,7 @@ def test_legacy_v4_volts_are_calibrated_once(tmp_path):
     replay = load_replay(path)
     np.testing.assert_allclose(replay.electrode_mV, [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]])
     assert replay.raw_V is not None
-    assert replay.ctx_index == 1
+    assert replay.analysis_channel_index == 0
 
 
 def test_canonical_units_must_be_millivolts(tmp_path):
@@ -76,9 +76,9 @@ def test_v5_reads_calibrated_mv_without_applying_gain_again(tmp_path):
 
 
 def test_sample_sidecar_overrides_conflicting_embedded_channel_labels():
-    sample = Path(__file__).resolve().parents[1] / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+    sample = Path(__file__).resolve().parents[1] / "sample" / "test_AI0_AI1.h5"
     replay = load_replay(sample)
-    assert replay.channel_labels == ("CA3", "Cortex")
-    assert replay.channel_roles == ("CA3", "Cortex")
-    assert replay.ctx_index == 1
-    assert "AI0=Cortex" in replay.metadata["replay_sidecar"]["provenance"]["embedded_metadata_conflict"]
+    assert replay.channel_labels == ("AI0", "AI1")
+    assert replay.channel_roles == ("input_1", "input_2")
+    assert replay.analysis_channel_index == 1
+    assert "generic physical-channel names" in replay.metadata["replay_sidecar"]["provenance"]["embedded_metadata_conflict"]

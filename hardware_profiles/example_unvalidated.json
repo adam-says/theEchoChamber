@@ -10,11 +10,11 @@
     "stimulus_isolator_identifier": null,
     "scope_or_dummy_load_evidence": null
   },
-  "electrode_labels": [
-    "CA3",
-    "Cortex"
+  "input_labels": [
+    "AI0",
+    "AI1"
   ],
-  "ctx_index": 1,
+  "analysis_channel_index": 0,
   "amplifier_gain": [
     null,
     null

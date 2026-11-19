@@ -120,7 +120,7 @@ def _fixture(onset: int, pause_call: int, *, fail_call: int | None = None,
     config = app.AppConfig(processing_block_ms=5.0, ao_target_lead_ms=100.0)
     config.validate()
     state = app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True},
     )
@@ -161,7 +161,7 @@ def _process_submit(config, core, scheduler, source_index: int):
         np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=source_index,
         ao_target_sample_index=source_index + config.ao_lead_samples,
         input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-        input_labels=("CA3", "EC"), input_ctx_index=1,
+        input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )
     assert reason is None
     target = source_index // config.chunk_size + config.ao_lead_chunks
@@ -677,7 +677,7 @@ def test_h5_ao_outcome_preserves_original_origin_and_both_absolute_range_bounds(
     config = app.AppConfig(record_dir=tmp_path, processing_block_ms=5.0)
     config.validate()
     state = app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True},
     )
@@ -697,7 +697,7 @@ def test_h5_ao_outcome_preserves_original_origin_and_both_absolute_range_bounds(
             np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=0,
             ao_target_sample_index=config.ao_lead_samples,
             input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-            input_labels=("CA3", "EC"), input_ctx_index=1,
+            input_labels=("CA3", "EC"), input_analysis_channel_index=1,
         )
         assert reason is None
         plan = core.last_admitted_pulse_plans[0]
@@ -717,7 +717,7 @@ def test_h5_ao_outcome_preserves_original_origin_and_both_absolute_range_bounds(
             np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=100,
             ao_target_sample_index=100 + config.ao_lead_samples,
             input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-            input_labels=("CA3", "EC"), input_ctx_index=1,
+            input_labels=("CA3", "EC"), input_analysis_channel_index=1,
         )
         assert reason is None
         assert np.any(first_safe) and not np.any(second_safe)
@@ -785,7 +785,7 @@ def _process_core_only(config, core, source_index: int):
         np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=source_index,
         ao_target_sample_index=source_index + config.ao_lead_samples,
         input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-        input_labels=("CA3", "EC"), input_ctx_index=1,
+        input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )
     assert reason is None
     return safe.reshape(-1)

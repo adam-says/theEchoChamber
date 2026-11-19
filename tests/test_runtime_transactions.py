@@ -22,10 +22,41 @@ import echoChamber as app
 
 def make_state(controller: str = "rule") -> app.RuntimeState:
     return app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller=controller,
         controller_ready={"esn": False, "rule": True, "pid": True},
     )
+
+
+def test_hardware_change_forces_open_loop_and_can_rebuild_after_drain():
+    state = make_state()
+    state.set_mode("closed-loop")
+    state.update_controller_calibration("rule", True)
+
+    generation = state.begin_hardware_change()
+    changing = state.snapshot()
+    assert changing.mode == "control"
+    assert not changing.armed
+    assert changing.transition_pending
+    assert not changing.controller_calibrated
+
+    state.acknowledge_drain(generation)
+    state.commit_hardware_routing_change(generation)
+    changed = state.snapshot()
+    assert changed.hardware_revision == 1
+    assert not changed.transition_pending
+
+
+def test_hardware_change_is_blocked_only_while_recording():
+    state = make_state()
+    state.set_acquiring(False)
+    generation = state.begin_hardware_change()
+    assert not state.snapshot().transition_pending
+    state.commit_hardware_routing_change(generation)
+
+    state.set_recording(True)
+    with pytest.raises(ValueError, match="stop recording"):
+        state.begin_hardware_change()
 
 
 def make_config() -> app.AppConfig:
@@ -327,7 +358,7 @@ def _make_baseline_handoff_core(*, band_rule=(100.0, 250.0), band_pid=(100.0, 25
     }
     config = app.dataclasses.replace(make_config(), controller="rule", controller_settings=settings)
     state = app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True},
         controller_settings=settings,
@@ -348,7 +379,7 @@ def _make_armed_discontinuity_core():
     }
     config = app.dataclasses.replace(make_config(), controller="rule", controller_settings=settings)
     state = app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True}, controller_settings=settings,
     )
@@ -415,7 +446,7 @@ def test_acquired_discontinuity_disarms_coalesces_and_suppresses_controller(disc
             "input_is_electrode_mV": True,
             "input_labels": ("Cortex", "CA3"),
             "input_roles": ("Cortex", "CA3"),
-            "input_ctx_index": 0,
+            "input_analysis_channel_index": 0,
         }
 
     before_generation = state.snapshot().generation
@@ -1330,7 +1361,7 @@ def test_uncalibrated_controller_can_compute_but_cannot_arm_until_after_drain():
 
 def test_threshold_pulse_amplitude_is_limited_for_esn_as_well_as_rule_pid():
     state = app.RuntimeState(esn_ready=True, start_paused=False, electrode_labels=("CA3", "EC"),
-        ctx_index=1, pulse_threshold_std=3, pulse_window_sec=10,
+        analysis_channel_index=1, pulse_threshold_std=3, pulse_window_sec=10,
         controller="esn", controller_ready={"none": True, "esn": True, "rule": True, "pid": True},
         pulse_max_amplitude_v=0.25)
     state.set_mode("closed-loop")

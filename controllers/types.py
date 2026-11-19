@@ -12,7 +12,7 @@ class ControllerInput:
     samples_mv: np.ndarray
     first_sample_index: int
     sample_rate_hz: float
-    ctx_index: int
+    analysis_channel_index: int
     validity_mask: np.ndarray
     stimulated_mask: np.ndarray | None
     channel_labels: tuple[str, ...]

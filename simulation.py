@@ -648,7 +648,7 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
                        simulation=True, on_generated=plant.observe_generated_ao,
                        inject_stall_ms=inject_stall_ms,
                        stall_on_first_pulse=stall_on_first_pulse)
-    roles, labels, ctx_index = ("CA3", "Cortex"), ("CA3", "EC"), 1
+    roles, labels, analysis_channel_index = ("CA3", "Cortex"), ("CA3", "EC"), 1
     blocks = int(np.ceil(duration_s * config.sample_rate / config.chunk_size))
     controller_trace: list[tuple[float, float, float]] = []
     feature_trace: list[dict[str, Any]] = []
@@ -656,7 +656,7 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
         for block in range(blocks):
             first = block * config.chunk_size
             values = plant.next_block(first, config.chunk_size)
-            generated = harness.process(first, values, roles, labels, ctx_index, stim_enabled=stim_enabled)
+            generated = harness.process(first, values, roles, labels, analysis_channel_index, stim_enabled=stim_enabled)
             if generated.stage == "skipped_source_block":
                 controller_trace.append((first / config.sample_rate, float("nan"), float("nan")))
                 feature_trace.append({"feature_valid": False,

@@ -224,7 +224,7 @@ class RuntimeClosureTests(unittest.TestCase):
         config.validate()
         state = app.RuntimeState(
             esn_ready=False, start_paused=False, electrode_labels=("CA3", "Cortex"),
-            ctx_index=1, pulse_threshold_std=config.pulse_threshold_std,
+            analysis_channel_index=1, pulse_threshold_std=config.pulse_threshold_std,
             pulse_window_sec=config.pulse_window_sec, pulse_polarity=config.pulse_polarity,
             controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
             controller_settings=settings, input_mapping_locked=True,
@@ -293,7 +293,7 @@ class RuntimeClosureTests(unittest.TestCase):
         config.validate()
         state = app.RuntimeState(
             esn_ready=False, start_paused=False, electrode_labels=("CA3", "Cortex"),
-            ctx_index=1, pulse_threshold_std=config.pulse_threshold_std,
+            analysis_channel_index=1, pulse_threshold_std=config.pulse_threshold_std,
             pulse_window_sec=config.pulse_window_sec, pulse_polarity=config.pulse_polarity,
             controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
             controller_settings=settings, input_mapping_locked=True,
@@ -318,7 +318,7 @@ class RuntimeClosureTests(unittest.TestCase):
                     ao_target_sample_index=first + config.ao_lead_samples,
                     input_is_electrode_mV=True,
                     input_roles=("CA3", "Cortex"),
-                    input_labels=("CA3", "Cortex"), input_ctx_index=1,
+                    input_labels=("CA3", "Cortex"), input_analysis_channel_index=1,
                 )
                 mask, computed, reason = _core_feature_block(core, before, config.chunk_size)
                 if before.transition_pending:

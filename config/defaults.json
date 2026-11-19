@@ -1,0 +1,64 @@
+{
+  "format_tag": "echo-chamber-application-defaults-v1",
+  "paths": {
+    "model_artifact": "artifacts/esn_corrected_v1.npz",
+    "mock_replay": "sample/test_AI0_AI1.h5",
+    "hardware_profile": "hardware_profiles/lab_pending_test.json",
+    "record_dir": "recordings"
+  },
+  "acquisition": {
+    "ai_channels": ["ai0", "ai1"],
+    "ao_channel": "ao0",
+    "amplifier_gain": [10.0, 10.0],
+    "ao_command_gain_v_per_esn_unit": 1.0,
+    "analysis_channel_index": 0,
+    "sample_rate_hz": 20000,
+    "processing_block_ms": 5.0,
+    "ao_target_lead_ms": 100.0,
+    "stimulation_recovery_ms": 0.0,
+    "ai_min_v": -10.0,
+    "ai_max_v": 10.0,
+    "terminal_configuration": "RSE"
+  },
+  "esn": {
+    "passthrough_dc_block_hz": 0.5,
+    "pulse_threshold_std": 3.0,
+    "pulse_window_sec": 10.0,
+    "pulse_polarity": "absolute",
+    "backend": "auto"
+  },
+  "trigger": {
+    "duration_ms": 5.0,
+    "polarity": "active_high",
+    "refractory_s": 0.5
+  },
+  "recording": {
+    "logger_queue_blocks": 2000,
+    "batch_s": 0.25,
+    "flush_s": 1.0
+  },
+  "interface": {
+    "host": "127.0.0.1",
+    "port": 8765,
+    "visual_downsample": 2,
+    "update_interval_s": 0.1,
+    "queue_packets": 1,
+    "open_browser": true,
+    "start_paused": false
+  },
+  "runtime": {
+    "watchdog_timeout_s": 0.25,
+    "mock_overload_ms": 0.0,
+    "default_controller": "none",
+    "allow_sustained_output_for_dry_test": false
+  },
+  "safety_fallback": {
+    "max_command_v": 5.0,
+    "max_slew_v_per_s": 2000.0,
+    "max_abs_area_v_s": 0.01,
+    "area_window_s": 1.0,
+    "max_active_fraction": 0.1,
+    "active_threshold_v": 3.5,
+    "max_consecutive_active_s": 0.05
+  }
+}

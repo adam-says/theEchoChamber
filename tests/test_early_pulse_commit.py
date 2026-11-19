@@ -55,7 +55,7 @@ def _make_core_and_scheduler(*, fault_on_first_partial_commit: bool = False):
     config.validate()
     state = app.RuntimeState(
         esn_ready=False, start_paused=False,
-        electrode_labels=("CA3", "EC"), ctx_index=1,
+        electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0,
         controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
     )
@@ -102,7 +102,7 @@ def _process_and_submit(config, core, scheduler, source_index: int):
         block, sample_index=source_index,
         ao_target_sample_index=source_index + config.ao_lead_samples,
         input_is_electrode_mV=True,
-        input_roles=("CA3", "Cortex"), input_labels=("CA3", "EC"), input_ctx_index=1,
+        input_roles=("CA3", "Cortex"), input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )
     assert reason is None
     target_block = source_index // config.chunk_size + config.ao_lead_chunks
@@ -180,7 +180,7 @@ def _process_core_block(config, core, source_index: int):
         np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=source_index,
         ao_target_sample_index=source_index + config.ao_lead_samples,
         input_is_electrode_mV=True,
-        input_roles=("CA3", "Cortex"), input_labels=("CA3", "EC"), input_ctx_index=1,
+        input_roles=("CA3", "Cortex"), input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )
     assert reason is None
     return safe

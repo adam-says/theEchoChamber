@@ -21,7 +21,7 @@ def _settings(band_hz=(100.0, 250.0)):
 
 def _state(settings=None):
     state = app.RuntimeState(
-        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+        esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True},
         controller_settings={"rule": dict(settings or _settings())},
@@ -54,7 +54,7 @@ def _process(core, config, sample_index):
         _input_block(config, sample_index), sample_index=sample_index,
         ao_target_sample_index=sample_index + config.ao_lead_samples,
         input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-        input_labels=("CA3", "EC"), input_ctx_index=1,
+        input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )
 
 

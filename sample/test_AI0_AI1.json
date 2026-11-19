@@ -1,0 +1,16 @@
+{
+  "format_tag": "echo-chamber-replay-sidecar-v1",
+  "data_file": "test_AI0_AI1.h5",
+  "data_sha256": "40c7fbb780ff97979dbc6507bb3613b186d87c528942769faf6f7a8769ff1dd1",
+  "sample_rate_hz": 20000,
+  "channel_labels_by_index": [
+    "AI0",
+    "AI1"
+  ],
+  "analysis_channel_index": 1,
+  "provenance": {
+    "recording_description": "Whole-slice 4-AP recording supplied for realistic mock replay",
+    "mapping_basis": "The bundled replay exposes its two physical inputs as AI0 and AI1.",
+    "embedded_metadata_conflict": "The legacy HDF5 contains experiment-specific labels. This sidecar intentionally provides generic physical-channel names for the modular application."
+  }
+}

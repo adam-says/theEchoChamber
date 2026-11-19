@@ -28,7 +28,7 @@ class OfflineUiContractTests(unittest.TestCase):
             'id="closed-loop-controller-section"',
             'id="closed-loop-output-section"',
             'id="fault-panel"',
-            'id="pulse-polarity"',
+            'id="controller-parameter-fields"',
             'id="tab-advanced"',
             'id="apply-output-settings"',
             '<option value="none">No controller</option>',
@@ -42,7 +42,10 @@ class OfflineUiContractTests(unittest.TestCase):
         self.assertIn('id="hardware-device"', html)
         self.assertIn('id="hardware-gain0"', html)
         self.assertIn('id="hardware-gain1"', html)
-        self.assertIn('id="analysis-channel"', html)
+        self.assertIn('data-controller-parameter', html)
+        self.assertIn('msg.controller_catalog', html)
+        self.assertIn("command: 'set_controller_settings'", html)
+        self.assertIn("command: 'set_amplifier_gain'", html)
         self.assertIn("command: 'set_channel_labels'", html)
         self.assertIn("if (!editableFieldsInitialized)", html)
         self.assertNotIn("document.activeElement", html)

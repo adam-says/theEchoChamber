@@ -194,7 +194,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
         matplotlib.use("Agg", force=True)
         with tempfile.TemporaryDirectory() as directory:
             config = replace(app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0),
-                             electrode_labels=("EC", "CA3"), ctx_index=0)
+                             electrode_labels=("EC", "CA3"), analysis_channel_index=0)
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
             path = recorder.start("ec-role")
             recorder.submit(self.make_block(0, config.chunk_size, 0.1, 1.0))
@@ -217,7 +217,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
     def test_generic_cortex_region_is_not_inferred_to_be_ec(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = replace(app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0),
-                             electrode_labels=("Cortex", "CA3"), ctx_index=0)
+                             electrode_labels=("Cortex", "CA3"), analysis_channel_index=0)
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
             path = recorder.start("generic-cortex-region")
             recorder.submit(self.make_block(0, config.chunk_size, 0.1, 1.0))
@@ -243,10 +243,10 @@ class EchoChamberRecorderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             config = replace(app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0),
-                             electrode_labels=("CA3", "Cortex"), ctx_index=1)
+                             electrode_labels=("CA3", "Cortex"), analysis_channel_index=1)
             state = app.RuntimeState(
                 esn_ready=False, start_paused=True, electrode_labels=config.electrode_labels,
-                ctx_index=config.ctx_index, pulse_threshold_std=3.0, pulse_window_sec=10.0,
+                analysis_channel_index=config.analysis_channel_index, pulse_threshold_std=3.0, pulse_window_sec=10.0,
                 controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
                 input_mapping_locked=False,
             )
@@ -256,7 +256,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
             result = json.loads(socket.sent[0])
             self.assertTrue(result["ok"])
             self.assertEqual(state.snapshot().electrode_labels, ("Input A", "Input B"))
-            self.assertEqual(state.snapshot().ctx_index, 1)
+            self.assertEqual(state.snapshot().analysis_channel_index, 1)
             self.assertEqual(recorder.config.electrode_labels, ("Input A", "Input B"))
 
             blank_socket = OneCommandSocket(json.dumps(
@@ -290,7 +290,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
             path = recorder.start("sparse-actions")
             state = app.RuntimeState(
-                esn_ready=False, start_paused=False, electrode_labels=("CA3", "Cortex"), ctx_index=1,
+                esn_ready=False, start_paused=False, electrode_labels=("CA3", "Cortex"), analysis_channel_index=1,
                 pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
                 controller_ready={"esn": False, "rule": True, "pid": True},
             )
@@ -361,7 +361,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config = app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0)
             state = app.RuntimeState(
-                esn_ready=False, start_paused=True, electrode_labels=("CA3", "EC"), ctx_index=1,
+                esn_ready=False, start_paused=True, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
                 pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
                 controller_ready={"esn": False, "rule": True, "pid": True},
             )

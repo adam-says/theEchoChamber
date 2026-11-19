@@ -12,16 +12,16 @@
     "stimulus_isolator_identifier": "ISO-Flex (exact unit pending)",
     "scope_or_dummy_load_evidence": null,
     "notes": [
-      "AI0=CA3 and AI1=Cortex is confirmed pending test.",
+      "Verify the AI0 and AI1 physical connections with known test signals.",
       "Amplifier gain 10 is the working value; reconcile it with the reported 100 mV/mV setting during test.",
       "AO conversion and stimulation limits are working assumptions pending NI/scope validation."
     ]
   },
-  "electrode_labels": [
-    "CA3",
-    "Cortex"
+  "input_labels": [
+    "AI0",
+    "AI1"
   ],
-  "ctx_index": 1,
+  "analysis_channel_index": 0,
   "amplifier_gain": [
     10.0,
     10.0

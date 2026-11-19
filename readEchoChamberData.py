@@ -123,10 +123,8 @@ def load_hdf5_v3_recording(data_path: Path) -> Recording:
                     raise ValueError(
                         f"HDF5 {'v6' if format_tag.endswith('v6') else 'v5'} electrode_mV "
                         "must declare channel roles and regions")
-                ctx_index = int(configuration.get("ctx_index", 1))
-                roles = ["Cortex" if i == ctx_index else "CA3" for i in range(len(labels))]
-                regions = ["EC" if roles[i] == "Cortex" and labels[i].casefold() in {"ec", "ctx"}
-                           else ("CA3" if roles[i] == "CA3" else labels[i]) for i in range(len(labels))]
+                roles = [f"input_{i + 1}" for i in range(len(labels))]
+                regions = list(labels)
                 metadata["channel_roles"] = roles
                 metadata["channel_regions"] = regions
         else:
@@ -216,8 +214,7 @@ def preferred_role_lfp_row(
                 region = str(channel_regions[index]) if index < len(channel_regions) else label
                 return (rows.index(name), unit), region
         raise ValueError(f"recording has no LFP row for {role} channel {label}")
-    fallback = "CA3" if role.casefold() == "ca3" else "Cortex"
-    return preferred_lfp_row(rows, fallback), fallback
+    raise ValueError(f"recording does not provide channel metadata for role {role!r}")
 
 
 def required_display_rows(
@@ -230,10 +227,13 @@ def required_display_rows(
         for label in channel_labels:
             inputs.append((preferred_lfp_row(rows, str(label)), str(label)))
     else:
-        inputs = [
-            preferred_role_lfp_row(rows, "CA3", channel_roles, channel_labels, channel_regions),
-            preferred_role_lfp_row(rows, "Cortex", channel_roles, channel_labels, channel_regions),
-        ]
+        electrode_rows = [name[:-len("_electrode_mV")] for name in rows
+                          if name.endswith("_electrode_mV")]
+        raw_rows = [name[:-len("_raw_V")] for name in rows if name.endswith("_raw_V")]
+        inferred = electrode_rows or raw_rows
+        if len(inferred) != 2:
+            raise ValueError("recording must provide two channel labels or exactly two input rows")
+        inputs = [(preferred_lfp_row(rows, label), label) for label in inferred]
     missing = [name for name in ("mode", "safe_ao_command_V") if name not in rows]
     if missing:
         raise ValueError(f"recording is missing required row(s): {', '.join(missing)}")
@@ -326,7 +326,7 @@ def plot_lfp_only(
     duration: float | None = None,
     max_points: int = 200_000,
 ) -> None:
-    """Interactive two-panel LFP view: CA3 above Cortex."""
+    """Interactive two-panel view of the two recorded inputs."""
     try:
         import matplotlib.pyplot as plt
     except ImportError as exc:
@@ -334,14 +334,13 @@ def plot_lfp_only(
 
     time, window = select_time_window(recording, start, duration)
     indices = display_indices(time.size, max_points)
-    names = ("CA3", "Cortex")
+    names = tuple(recording.metadata.get("channel_labels", ()))
+    if len(names) != 2:
+        raise ValueError("recording must provide exactly two channel labels")
     rows: list[tuple[str, int, str]] = []
     for name in names:
-        (row_index, unit), region = preferred_role_lfp_row(
-            recording.rows, name, recording.metadata.get("channel_roles", ()),
-            recording.metadata.get("channel_labels", ()), recording.metadata.get("channel_regions", ()),
-        )
-        rows.append((region, row_index, unit))
+        row_index, unit = preferred_lfp_row(recording.rows, str(name))
+        rows.append((str(name), row_index, unit))
 
     figure, axes = plt.subplots(2, 1, sharex=True, figsize=(14, 7), squeeze=False)
     for axis, (name, row_index, unit) in zip(axes[:, 0], rows):
@@ -372,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-rows", action="store_true", help="print recorded row names and exit")
     parser.add_argument(
         "--lfp-only", action="store_true",
-        help="interactive CA3/Cortex view only, with CA3 on top",
+        help="interactive two-input signal view only",
     )
     return parser
 

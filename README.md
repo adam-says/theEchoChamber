@@ -5,9 +5,15 @@
 </p>
 
 The Echo Chamber is research software for low-latency, closed-loop LFP
-acquisition with an NI USB-6343. The application records CA3 and cortical
+acquisition with an NI USB-6343. The application records two user-named input
 signals and supports interchangeable rule, PID, and Echo State Network (ESN)
 controllers through a shared, pulse-only stimulus-isolator trigger path.
+
+Application defaults are defined once in `config/defaults.json`. Both the
+command-line parser and `AppConfig` load that file; CLI arguments are temporary
+overrides. Hardware calibration/safety values remain in `hardware_profiles/`,
+and controller-specific defaults remain with each entry in
+`controllers/controllers.json`.
 
 **User-selected biological task (2026-10-30):** regulate the CA3 100–250 Hz
 RMS envelope, smoothed over 10 ms and normalized to the frozen valid baseline,
@@ -405,7 +411,7 @@ Run the 5 ms processing benchmark against synthetic or recorded data:
 ```powershell
 python benchmarkEchoChamberProcessing.py --stim-mode off
 python benchmarkEchoChamberProcessing.py `
-  --input sample\test_AI0_CA3_AI1_CTX.h5 --stim-mode off
+  --input sample\test_AI0_AI1.h5 --stim-mode off
 ```
 
 Plot a recording:

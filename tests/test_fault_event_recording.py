@@ -113,7 +113,7 @@ class FaultEventRecordingTests(unittest.TestCase):
             recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
             path = recorder.start("simulated-fault-zero")
             state = app.RuntimeState(
-                esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+                esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
                 pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
                 controller_ready={"esn": False, "rule": True, "pid": True},
             )

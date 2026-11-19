@@ -954,7 +954,7 @@ class _Harness:
         self.esn = app.EsnRuntime(config.model_artifact, config)
         self.state = app.RuntimeState(
             esn_ready=self.esn.ready, start_paused=False,
-            electrode_labels=config.electrode_labels, ctx_index=config.ctx_index,
+            electrode_labels=config.electrode_labels, analysis_channel_index=config.analysis_channel_index,
             pulse_threshold_std=config.pulse_threshold_std,
             pulse_window_sec=config.pulse_window_sec,
             controller=config.controller,
@@ -1240,7 +1240,7 @@ class _Harness:
         return row
 
     def process(self, source_index: int, values_mv: np.ndarray, roles: tuple[str, str],
-                labels: tuple[str, str], ctx_index: int, *, arm_after_drain: bool = True,
+                labels: tuple[str, str], analysis_channel_index: int, *, arm_after_drain: bool = True,
                 stim_enabled: bool = True) -> app.GeneratedAoBlock:
         source_availability_lag_ms: float | None = None
         if self.base_sample_index is None:
@@ -1281,7 +1281,7 @@ class _Harness:
                 values_mv, sample_index=source_index,
                 ao_target_sample_index=source_index + self.config.ao_lead_samples,
                 input_is_electrode_mV=True, input_roles=roles, input_labels=labels,
-                input_ctx_index=ctx_index,
+                input_analysis_channel_index=analysis_channel_index,
             )
         finally:
             end = time.perf_counter_ns()
@@ -2090,14 +2090,14 @@ def run_replay_case(replay_path: Path, controller: str, *, lead_ms: float = 100.
         config = replace(
             _make_config(controller, lead_ms, record_dir),
             electrode_labels=replay.channel_labels,
-            ctx_index=replay.ctx_index,
+            analysis_channel_index=replay.analysis_channel_index,
         )
         trace_meta = {
             "path": str(replay_path), "sha256": file_sha256(replay_path),
             "sample_count": replay.sample_count, "sample_rate_hz": replay.sample_rate_hz,
             "duration_seconds": replay.duration_seconds,
             "labels": replay.channel_labels, "roles": replay.channel_roles,
-            "ctx_index": replay.ctx_index, "segments": [asdict(s) for s in replay.segments],
+            "analysis_channel_index": replay.analysis_channel_index, "segments": [asdict(s) for s in replay.segments],
             "metadata": replay.metadata,
         }
         case_id = _run_id(replay_path.stem, controller, lead_ms)
@@ -2122,7 +2122,7 @@ def run_replay_case(replay_path: Path, controller: str, *, lead_ms: float = 100.
     limit_samples = int(round(limit_seconds * replay.sample_rate_hz)) if limit_seconds is not None else None
     try:
         for source_index, values in _replay_blocks(replay, limit_samples):
-            harness.process(source_index, values, replay.channel_roles, replay.channel_labels, replay.ctx_index)
+            harness.process(source_index, values, replay.channel_roles, replay.channel_labels, replay.analysis_channel_index)
         metrics = harness.finish()
         if on_metrics:
             on_metrics(metrics)

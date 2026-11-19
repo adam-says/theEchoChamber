@@ -10,7 +10,7 @@ import pytest
 
 import benchmarkControllers as benchmark
 import echoChamber as app
-from readEchoChamberData import load_recording, preferred_role_lfp_row
+from readEchoChamberData import load_recording, preferred_lfp_row
 from replay import load_replay
 
 
@@ -25,7 +25,7 @@ def _write_v1_v2(path: Path, tag: str) -> tuple[np.ndarray, np.ndarray, np.ndarr
     # v1/v2 have no roles dataset; this fixture explicitly declares channel 0
     # as Cortex in configuration rather than inferring an ambiguous mapping.
     metadata = {"configuration": {
-        "sample_rate": 1_000, "amplifier_gain": [10.0, 20.0], "ctx_index": 0,
+        "sample_rate": 1_000, "amplifier_gain": [10.0, 20.0], "analysis_channel_index": 0,
     }}
     with h5py.File(path, "w") as h5:
         h5.attrs["schema"] = "echo-chamber-recording"
@@ -68,8 +68,8 @@ def test_v1_v2_viewer_and_replay_keep_units_indices_modes_and_channel_mapping(
     replay = load_replay(path)
     assert replay.sample_rate_hz == 1_000
     assert replay.channel_labels == ("Cortex", "CA3")
-    assert replay.channel_roles == ("Cortex", "CA3")
-    assert replay.ctx_index == 0
+    assert replay.channel_roles == ("input_1", "input_2")
+    assert replay.analysis_channel_index == 0
     assert replay.raw_V is not None
     np.testing.assert_allclose(replay.raw_V, np.vstack((cortex_v, ca3_v)))
     # Cortex gain=10, CA3 gain=20: convert V to mV exactly once per row.
@@ -79,9 +79,9 @@ def test_v1_v2_viewer_and_replay_keep_units_indices_modes_and_channel_mapping(
         (500, 3), (550, 2),
     ]
 
-    # Legacy viewer rows have no roles metadata. Their recorded labels still
-    # identify Cortex and preserve the original raw-voltage unit.
-    (row, unit), _region = preferred_role_lfp_row(viewed.rows, "Cortex")
+    # Legacy viewer rows have no roles metadata. Resolve the stored label
+    # directly without assigning a biological role.
+    row, unit = preferred_lfp_row(viewed.rows, "Cortex")
     assert viewed.rows[row] == "Cortex_raw_V"
     assert unit == "V"
 
@@ -95,7 +95,7 @@ def _write_v3(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                           ("expected_ai_sample_index", "<u8"),
                           ("actual_ai_sample_index", "<u8")])
     metadata = {"configuration": {"sample_rate": 2_000,
-                                   "amplifier_gain": [10.0, 20.0], "ctx_index": 0}}
+                                   "amplifier_gain": [10.0, 20.0], "analysis_channel_index": 0}}
     with h5py.File(path, "w") as h5:
         h5.attrs["schema"] = "echo-chamber-recording"
         h5.attrs["format_tag"] = "echoChamber_H5_v3"
@@ -133,8 +133,8 @@ def test_v3_viewer_and_replay_scale_volts_once_and_keep_absolute_timeline(
 
     replay = load_replay(path)
     assert replay.channel_labels == ("EC", "CA3")
-    assert replay.channel_roles == ("Cortex", "CA3")
-    assert replay.ctx_index == 0
+    assert replay.channel_roles == ("input_1", "input_2")
+    assert replay.analysis_channel_index == 0
     assert replay.raw_V is not None
     np.testing.assert_array_equal(replay.raw_V, raw)
     np.testing.assert_allclose(replay.electrode_mV[0], raw[0] * 100.0)
@@ -240,7 +240,7 @@ def test_mock_daq_latched_fault_stops_source_cursor_without_dummy_frames(
         sample_rate_hz=20_000.0,
         channel_labels=("CA3", "EC"),
         channel_roles=("CA3", "Cortex"),
-        ctx_index=1,
+        analysis_channel_index=1,
         metadata={"fixture": "fault-stop-prefix"},
     )
     config = app.AppConfig(
@@ -251,7 +251,7 @@ def test_mock_daq_latched_fault_stops_source_cursor_without_dummy_frames(
     config.validate()
     state = app.RuntimeState(
         esn_ready=False, start_paused=False, electrode_labels=replay.channel_labels,
-        ctx_index=replay.ctx_index, pulse_threshold_std=3.0, pulse_window_sec=10.0,
+        analysis_channel_index=replay.analysis_channel_index, pulse_threshold_std=3.0, pulse_window_sec=10.0,
         controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
     )
     state.set_recording(True)

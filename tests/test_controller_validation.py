@@ -425,7 +425,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
             )
             self.assertTrue(result.recording_completed)
             self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("CA3", "EC"))
-            self.assertEqual(environment["config"]["ctx_index"], 1)
+            self.assertEqual(environment["config"]["analysis_channel_index"], 0)
             self.assertEqual(environment["ui_channel_mapping"],
                              {"channels": ["CA3", "EC"]})
             with h5py.File(environment["recording_file"], "r") as recorded:
@@ -438,7 +438,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                                   for x in channel_data.attrs["channel_regions"]], ["CA3", "EC"])
                 metadata = json.loads(recorded.attrs["metadata_json"])
                 self.assertEqual(tuple(metadata["configuration"]["electrode_labels"]), ("CA3", "EC"))
-                self.assertEqual(metadata["configuration"]["ctx_index"], 1)
+                self.assertEqual(metadata["configuration"]["analysis_channel_index"], 0)
 
     def test_reversed_ec_channel_order_is_preserved_in_websocket_packet(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -462,12 +462,12 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
             )
         self.assertTrue(result.recording_completed)
         self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("EC", "CA3"))
-        self.assertEqual(environment["config"]["ctx_index"], 0)
+        self.assertEqual(environment["config"]["analysis_channel_index"], 0)
         self.assertEqual(environment["ui_channel_mapping"],
                          {"channels": ["EC", "CA3"]})
 
     def test_short_benchmark_uses_recorder_ui_and_shared_ao_scheduler(self) -> None:
-        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         with tempfile.TemporaryDirectory() as directory:
             for controller in ("rule", "pid", "esn"):
                 with self.subTest(controller=controller):
@@ -502,12 +502,12 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                                      "40c7fbb780ff97979dbc6507bb3613b186d87c528942769faf6f7a8769ff1dd1")
 
     def test_paced_replay_refuses_to_repeat_a_finite_source_implicitly(self) -> None:
-        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         with self.assertRaisesRegex(ValueError, "finite source ends"):
             run_replay_case(trace, "rule", limit_seconds=10_000.0, paced=True)
 
     def test_unpaced_backpressure_keeps_queue_bounded_without_advancing_source_clock(self) -> None:
-        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_CA3_AI1_CTX.h5"
+        trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         real_config = benchmark._make_config
         real_append = app.H5Recorder._append_block_records
 
@@ -874,7 +874,7 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
         config = app.AppConfig(processing_block_ms=5.0, ao_target_lead_ms=100.0)
         config.validate()
         state = app.RuntimeState(
-            esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), ctx_index=1,
+            esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
             pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
             controller_ready={"esn": False, "rule": True, "pid": True},
         )
@@ -903,7 +903,7 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
                 np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=source_index,
                 ao_target_sample_index=source_index + config.ao_lead_samples,
                 input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-                input_labels=("CA3", "EC"), input_ctx_index=1,
+                input_labels=("CA3", "EC"), input_analysis_channel_index=1,
             )
             self.assertIsNone(reason)
             admitted_shapes.extend((source_index, plan.pulse_id, plan.waveform_v.size,

@@ -1,0 +1,74 @@
+{
+  "format_tag": "echo-chamber-controller-registry-v1",
+  "controllers": [
+    {
+      "id": "none",
+      "display_name": "No controller",
+      "module": null,
+      "class_name": null,
+      "constructor": "none",
+      "requires_calibration": false,
+      "parameters": []
+    },
+    {
+      "id": "rule",
+      "display_name": "Rule-based",
+      "module": "controllers.rule",
+      "class_name": "RuleController",
+      "constructor": "sample_rate",
+      "requires_calibration": true,
+      "parameters": [
+        {"key": "analysis_channel", "label": "Analysis channel", "kind": "channel", "default": 0},
+        {"key": "lower_z", "label": "Lower SD", "kind": "number", "default": 1.5, "minimum": 0, "maximum": 20, "step": 0.1},
+        {"key": "upper_z", "label": "Upper SD", "kind": "number", "default": 3.0, "minimum": 0.1, "maximum": 20, "step": 0.1},
+        {"key": "band_hz", "label": "Filter band (Hz)", "kind": "number_pair", "default": [100.0, 250.0], "minimum": 1, "maximum": 10000, "step": 1}
+      ]
+    },
+    {
+      "id": "pid",
+      "display_name": "PID",
+      "module": "controllers.pid",
+      "class_name": "PIDController",
+      "constructor": "sample_rate",
+      "requires_calibration": true,
+      "parameters": [
+        {"key": "analysis_channel", "label": "Analysis channel", "kind": "channel", "default": 0},
+        {"key": "kp", "label": "Kp", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
+        {"key": "ki", "label": "Ki", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
+        {"key": "kd", "label": "Kd", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
+        {"key": "target_z", "label": "Target z", "kind": "number", "default": 0.0, "step": 0.1},
+        {"key": "direction", "label": "Direction", "kind": "choice", "default": 1, "choices": [1, -1]},
+        {"key": "max_rate_hz", "label": "Maximum rate (Hz)", "kind": "number", "default": 2.0, "minimum": 0, "maximum": 2, "step": 0.1},
+        {"key": "update_ms", "label": "Update interval (ms)", "kind": "number", "default": 5.0, "minimum": 0.05, "step": 0.05},
+        {"key": "derivative_tau_s", "label": "Derivative time constant (s)", "kind": "number", "default": 0.02, "minimum": 0, "step": 0.001},
+        {"key": "band_hz", "label": "Filter band (Hz)", "kind": "number_pair", "default": [100.0, 250.0], "minimum": 1, "maximum": 10000, "step": 1}
+      ]
+    },
+    {
+      "id": "esn",
+      "display_name": "ESN",
+      "module": "controllers.esn",
+      "class_name": "EsnController",
+      "constructor": "esn_bridge",
+      "requires_calibration": false,
+      "parameters": [
+        {"key": "analysis_channel", "label": "Analysis channel", "kind": "channel", "default": 0, "target": "runtime"},
+        {"key": "pulse_threshold_std", "label": "Threshold (SD)", "kind": "number", "default": 3.0, "minimum": 0.1, "maximum": 20, "step": 0.1, "target": "runtime"},
+        {"key": "pulse_window_sec", "label": "Baseline (s)", "kind": "number", "default": 10.0, "minimum": 1, "maximum": 120, "step": 1, "target": "runtime"},
+        {"key": "pulse_polarity", "label": "Detection polarity", "kind": "choice", "default": "absolute", "choices": ["absolute", "positive", "negative"], "target": "runtime"}
+      ]
+    },
+    {
+      "id": "test",
+      "display_name": "Test",
+      "module": "controllers.test",
+      "class_name": "TestController",
+      "requires_calibration": false,
+      "parameters": [
+        {"key": "analysis_channel", "label": "Analysis channel", "kind": "channel", "default": 0},
+        {"key": "threshold_mv", "label": "Threshold (mV)", "kind": "number", "default": 0.0, "step": 0.1},
+        {"key": "minimum_duration_ms", "label": "Minimum duration (ms)", "kind": "number", "default": 10.0, "minimum": 0.05, "step": 0.05}
+      ]
+    }
+  ]
+}
