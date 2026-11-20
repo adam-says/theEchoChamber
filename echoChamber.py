@@ -4227,75 +4227,39 @@ class ScheduledAo:
                                         sample_index=target_block * chunk, generation=old_generation,
                                         stage=stage, controller=snapshot.controller, waveform=waveform,
                                         events=events, reason="generation transition before AO output")
-                    generated_frontier = math.ceil(generated / chunk)
-                    if self._next_block < generated_frontier:
-                        with self.command_lock:
-                            elapsed_targets = []
-                            for target in tuple(self.commands):
-                                if target < generated_frontier:
-                                    elapsed_targets.append((target, self.commands.pop(target)))
-                            self._next_block = generated_frontier
-                        missed_partial_tail = any(
-                            self.lifecycle.has_committed_pulse(entry[2]) for _, entry in elapsed_targets
-                        )
-                        active_host_miss = (
-                            snapshot.mode == "closed-loop" and snapshot.acquiring
-                            and not snapshot.transition_pending and snapshot.fault is None
-                        )
-                        with self.stats.lock:
-                            self.stats.late_commands += len(elapsed_targets)
-                            self.stats.pulse_tail_misses += int(missed_partial_tail)
-                            self.stats.active_demand_misses += int(active_host_miss)
-                        reason = ("partly committed pulse tail missed its original AO samples"
-                                  if missed_partial_tail else "AO host refill stalled past committed output")
-                        for target_block, entry in elapsed_targets:
-                            _, generation, events = entry
-                            self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                                target_block, entry, chunk, "cancelled",
-                                "target elapsed before NI reservation"))
-                            if self.ao_outcome is not None:
-                                self.ao_outcome(generation, False, reason)
-                            record_sparse_ao_outcome(self.recorder,
-                                sample_index=target_block * chunk, generation=generation,
-                                stage="tail_missed" if missed_partial_tail else "late",
-                                controller=snapshot.controller, waveform=entry[0], events=events,
-                                reason=reason)
-                        if missed_partial_tail or active_host_miss:
-                            self.request_safe_zero()
-                            self.state.fault(reason)
                     queued = self._next_block * chunk - generated
                     deficit_blocks = max(0, math.ceil((lead_samples - queued) / chunk))
                     if deficit_blocks and (queued <= deadline_samples or self.force_safe.is_set()):
                         first_target = self._next_block
                         reserved = self._take_contiguous(first_target, deficit_blocks, snapshot.generation)
                         refill = [value for _, value, _, _ in reserved]
-                        missing_count = deficit_blocks - len(refill)
-                        zero_count = missing_count
                         latest_state = self.state.snapshot()
-                        producer_running = (
+                        active_output = (
                             not self.force_safe.is_set()
                             and latest_state.generation == snapshot.generation
                             and not latest_state.transition_pending
                             and latest_state.acquiring
                             and latest_state.mode == "closed-loop"
+                            and latest_state.armed
+                            and latest_state.stim_mode != "off"
                         )
-                        active_output = (producer_running and latest_state.armed
-                                         and latest_state.stim_mode != "off")
+                        missing_count = deficit_blocks - len(refill)
+                        zero_count = missing_count
                         urgent_missing = (
                             missing_count > 0
+                            and active_output
                             and self.lifecycle.missing_refill_is_urgent(
                                 first_target, len(reserved), generated, chunk, deadline_samples)
                         )
-                        active_miss = (
-                            urgent_missing and active_output
-                        )
-                        defer_missing = missing_count > 0 and producer_running and not urgent_missing
+                        active_miss = urgent_missing and active_output
+                        defer_missing = missing_count > 0 and active_output and not urgent_missing
                         if zero_count and not defer_missing:
+                            # This is the a215905 policy for open-loop and
+                            # disarmed operation: complete the refill now with
+                            # explicit safe zeros. Armed output keeps the newer
+                            # pulse-suffix guard until its true deadline.
                             refill.extend(np.zeros(chunk, dtype=np.float64) for _ in range(zero_count))
                         elif defer_missing:
-                            # The writable frontier is still beyond the safe
-                            # deadline. Submit the ready prefix and wait for
-                            # processing to supply the future suffix.
                             zero_count = 0
 
                         if refill:
