@@ -2,19 +2,16 @@ from types import SimpleNamespace
 from threading import Event, RLock
 
 import numpy as np
-import pytest
 
 import echoChamber as app
 
 
-@pytest.mark.parametrize("edge", [False, True])
-def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
+def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
     calls = []
     completed = Event()
     rejected_interval = Event()
     loaded = Event()
     now = [10.0]
-    ao_task = None
     snapshot = SimpleNamespace(running=True, acquiring=True, mode="control",
                                armed=False, transition_pending=False, fault=None,
                                generation=1, controller="test", trigger_refractory_s=0.5,
@@ -28,16 +25,9 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
 
     class Task:
         def __init__(self, name):
-            nonlocal ao_task
-            self.name = name
             self.ao_channels = SimpleNamespace(add_ao_voltage_chan=lambda *a, **k: None)
-            self.do_channels = SimpleNamespace(add_do_chan=lambda *a, **k: None)
             self.timing = SimpleNamespace(cfg_samp_clk_timing=lambda *a, **k: calls.append(k))
-            self.triggers = SimpleNamespace(start_trigger=SimpleNamespace(
-                cfg_dig_edge_start_trig=lambda *a: None))
-            self.out_stream = SimpleNamespace(total_samp_per_chan_generated=0)
-            if name == "echo-chamber-ao-pulse":
-                ao_task = self
+            self.out_stream = SimpleNamespace()
 
         def __enter__(self):
             return self
@@ -46,15 +36,13 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
             pass
 
         def write(self, voltage, **kwargs):
-            if self.name == "echo-chamber-ao-edge":
-                if voltage:
-                    calls.append("edge")
-                    ao_task.out_stream.total_samp_per_chan_generated += 3
-            else:
-                calls.append(voltage)
+            calls.append(voltage)
 
         def start(self):
             calls.append("start")
+
+        def control(self, mode):
+            calls.append(mode)
 
         def is_task_done(self):
             return True
@@ -75,27 +63,25 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
 
     monkeypatch.setattr(app, "nidaqmx", SimpleNamespace(Task=Task))
     monkeypatch.setattr(app, "AcquisitionType", SimpleNamespace(FINITE="finite"))
+    monkeypatch.setattr(app, "TaskMode", SimpleNamespace(TASK_COMMIT="commit"))
     monkeypatch.setattr(app, "RegenerationMode",
                         SimpleNamespace(DONT_ALLOW_REGENERATION=0, ALLOW_REGENERATION=1))
     monkeypatch.setattr(app, "AnalogSingleChannelWriter",
                         lambda *a, **k: SimpleNamespace(write_many_sample=write_waveform))
     monkeypatch.setattr(app, "time", SimpleNamespace(
         monotonic=lambda: now[0], perf_counter_ns=lambda: int(now[0] * 1e9)))
-    ao = app.FinitePulseAo(app.AppConfig(bench_ao_edge=("port0/line0", "PFI0") if edge else None),
-                           state, publish)
+    ao = app.FinitePulseAo(app.AppConfig(), state, publish)
     plan = app.SafetyAdmittedPulsePlan("p", 1, 0, 0, 0, np.ones(2))
     ao.start()
     try:
         assert loaded.wait(2)
         ao.submit(plan)
         assert calls == [0.0, {"sample_mode": "finite", "samps_per_chan": 3},
-                         [1.0, 1.0, 0.0], "cancelled"]
+                         [1.0, 1.0, 0.0], "commit", "cancelled"]
         snapshot.mode, snapshot.armed = "closed-loop", True
         ao.submit(plan)
         assert completed.wait(2)
-        assert calls[4:] == (["start", "reserved", "edge", "committed"] if edge
-                             else ["reserved", "start", "stop", "committed"])
-        launch = "edge" if edge else "start"
+        assert calls[5:] == ["reserved", "start", "stop", "committed"]
         # Wait for the worker to release its slot before testing the interval.
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
@@ -104,13 +90,14 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
         assert rejected_interval.wait(2)
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
-        assert calls.count(launch) == 1
+        assert calls.count("start") == 1
         now[0] = 10.5
         completed.clear()
         ao.submit(plan)
         assert completed.wait(2)
-        assert calls.count(launch) == 2
+        assert calls.count("start") == 2
         assert calls.count([1.0, 1.0, 0.0]) == 1
+        assert calls.count("commit") == 1
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
         snapshot.armed = False
@@ -119,9 +106,7 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch, edge):
         loaded.clear()
         snapshot.waveform_key = (0.5, 0.15, "active_low")
         assert loaded.wait(2)
-        assert calls.count(launch) == 2
-        if edge:
-            assert calls.count("start") == 1
+        assert calls.count("start") == 2
         assert calls.count([-0.5, -0.5, -0.5, 0.0]) == 1
     finally:
         ao.stop()

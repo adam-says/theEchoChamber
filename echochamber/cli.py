@@ -39,8 +39,6 @@ def build_parser(*, defaults: ApplicationDefaults,
                         help="DAQ/controller processing interval in milliseconds")
     parser.add_argument("--measure-ai-backlog", action="store_true",
                         help="bench only: sample the NI unread input count after each read")
-    parser.add_argument("--bench-ao-edge", nargs=2, metavar=("PORT0_LINE", "PFI_INPUT"),
-                        help="bench only: trigger preloaded AO via a jumper from e.g. port0/line0 to PFI0")
     parser.add_argument("--ao-target-lead-ms", type=float, default=defaults.value("clocked_mock", "ao_target_lead_ms"),
                         help="clocked mock output lead; not used by finite NI output")
     parser.add_argument("--passthrough-dc-block-hz", type=float, default=esn["passthrough_dc_block_hz"])
