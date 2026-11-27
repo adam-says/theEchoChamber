@@ -115,6 +115,14 @@ class _BlockingNiWriter:
         return int(array.size)
 
 
+def test_finite_output_has_no_streaming_lead_or_predicted_artifact_mask():
+    config, _, _, core, *_ = _fixture(80, 2)
+    core.process(np.zeros((2, config.chunk_size)), sample_index=0, finite_ao=True)
+    plan, = core.last_admitted_pulse_plans
+    assert plan.target_onset_sample_index == plan.source_onset_sample_index
+    assert core._stimulated_intervals == []
+
+
 def _fixture(onset: int, pause_call: int, *, fail_call: int | None = None,
              written_count: int | None = None, defer_outcomes: bool = False):
     config = app.AppConfig(processing_block_ms=5.0, ao_target_lead_ms=100.0)

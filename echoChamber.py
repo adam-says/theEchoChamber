@@ -194,6 +194,8 @@ class AppConfig:
     analysis_channel_index: int = _ACQUISITION_DEFAULTS["analysis_channel_index"]
     sample_rate: int = _ACQUISITION_DEFAULTS["sample_rate_hz"]
     processing_block_ms: float = _ACQUISITION_DEFAULTS["processing_block_ms"]
+    ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
+    ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
     ao_target_lead_ms: float = _ACQUISITION_DEFAULTS["ao_target_lead_ms"]
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
@@ -261,7 +263,7 @@ class AppConfig:
     def _physical(self, channel: str) -> str:
         return channel if "/" in channel else f"{self.device}/{channel}"
 
-    def validate(self) -> None:
+    def validate(self, *, clocked_ao: bool = True) -> None:
         if len(self.ai_channels) != 2 or len(set(self.ai_channels)) != 2:
             raise ValueError("exactly two distinct LFP AI channels are required")
         if len(self.amplifier_gain) != 2 or not all(
@@ -281,15 +283,19 @@ class AppConfig:
         exact_chunk_samples = self.sample_rate * self.processing_block_ms / 1_000.0
         if not math.isclose(exact_chunk_samples, round(exact_chunk_samples)):
             raise ValueError("processing_block_ms must resolve to a whole number of samples")
-        if not math.isfinite(self.ao_target_lead_ms) or self.ao_target_lead_ms <= 0:
-            raise ValueError("ao_target_lead_ms must be finite and positive")
-        exact_lead_samples = self.sample_rate * self.ao_target_lead_ms / 1_000.0
-        if not math.isclose(exact_lead_samples, round(exact_lead_samples)):
-            raise ValueError("ao_target_lead_ms must resolve to a whole number of samples")
-        if self.ao_lead_samples % self.chunk_size:
-            raise ValueError("AO target lead must resolve to a whole number of processing chunks")
-        if self.ao_lead_chunks < 4:
-            raise ValueError("AO target lead must contain at least four processing chunks")
+        if not all(math.isfinite(value) and value > 0
+                   for value in (self.ai_driver_buffer_ms, self.ai_queue_ms)):
+            raise ValueError("AI buffer durations must be finite and positive")
+        if clocked_ao:
+            if not math.isfinite(self.ao_target_lead_ms) or self.ao_target_lead_ms <= 0:
+                raise ValueError("ao_target_lead_ms must be finite and positive")
+            exact_lead_samples = self.sample_rate * self.ao_target_lead_ms / 1_000.0
+            if not math.isclose(exact_lead_samples, round(exact_lead_samples)):
+                raise ValueError("ao_target_lead_ms must resolve to a whole number of samples")
+            if self.ao_lead_samples % self.chunk_size:
+                raise ValueError("AO target lead must resolve to a whole number of processing chunks")
+            if self.ao_lead_chunks < 4:
+                raise ValueError("AO target lead must contain at least four processing chunks")
         if not math.isfinite(self.stimulation_recovery_ms) or self.stimulation_recovery_ms < 0:
             raise ValueError("stimulation_recovery_ms must be finite and non-negative")
         if self.passthrough_dc_block_hz < 0:
@@ -548,10 +554,11 @@ class RuntimeState:
                 self._armed = False
             return changed
 
-    def set_stim(self, stim_mode: str, gain: float,
-                 max_gain: float = _SAFETY_DEFAULTS["max_command_v"]) -> None:
+    def set_stim(self, stim_mode: str, gain: float, max_gain: float | None = None) -> None:
         if stim_mode not in VALID_STIM_MODES:
             raise ValueError(f"invalid stimulation mode: {stim_mode}")
+        if max_gain is None:
+            max_gain = self._pulse_max_amplitude_v
         if not math.isfinite(gain) or not 0 <= gain <= max_gain:
             raise ValueError(f"stim_gain must be finite and in [0, {max_gain}]")
         with self._lock:
@@ -2388,6 +2395,7 @@ class ProcessingCore:
         input_roles: Optional[tuple[str, str]] = None,
         input_labels: Optional[tuple[str, str]] = None,
         input_analysis_channel_index: Optional[int] = None,
+        finite_ao: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, float, Optional[str]]:
         snapshot = self.state.snapshot()
         self.last_processed_generation = snapshot.generation
@@ -2619,7 +2627,8 @@ class ProcessingCore:
                     sample_count=self.config.chunk_size, sample_rate_hz=self.config.sample_rate,
                     armed=snapshot.armed, validity_mask=valid,
                     amplitude_v=snapshot.stim_gain, generation=snapshot.generation,
-                    scheduler_lead_samples=self.config.ao_lead_samples,
+                    scheduler_lead_samples=0 if finite_ao else self.config.ao_lead_samples,
+                    enforce_sample_interval=not finite_ao,
                     latest_sample_index=source_sample_index + self.config.chunk_size - 1,
                     controller_id=snapshot.controller,
                 )
@@ -2628,7 +2637,9 @@ class ProcessingCore:
             raw = act.waveform_v.reshape(1, -1)
             command = raw.copy()
             pulse_fired = (raw != 0).astype(np.float64)
-            for event in act.pulse_events:
+            # Finite AO has no scheduled physical onset on the AI clock.
+            # Only clocked output can use these indices for an artifact mask.
+            for event in (() if finite_ao else act.pulse_events):
                 if event.status in {"rendered_for_ao", "committed_tail_rendered"}:
                     start = event.target_onset_sample_index
                     stop = start + round(self.actuator.pulse_duration_ms * self.config.sample_rate / 1000.0)
@@ -2992,11 +3003,7 @@ class AsyncUiProcessingCore(ProcessingCore):
                     "stim_mode": snapshot.stim_mode,
                     "stim_gain": snapshot.stim_gain,
                     "pulse_amplitude_V": (snapshot.stim_gain if snapshot.controller != "none" else None),
-                    "max_pulse_amplitude_V": pulse_amplitude_limit_v(self.config.safety,
-                                                                      self.config.sample_rate,
-                                                                      pulse_duration_ms=self.actuator.pulse_duration_ms,
-                                                                      pulse_frequency_hz=self.actuator.pulse_frequency_hz,
-                                                                      refractory_s=self.actuator.refractory_s),
+                    "max_pulse_amplitude_V": self.config.safety.max_command_v,
                     "pulse_threshold_std": snapshot.pulse_threshold_std,
                     "pulse_window_sec": snapshot.pulse_window_sec,
                     "pulse_polarity": snapshot.pulse_polarity,
@@ -4612,10 +4619,12 @@ class RealDaq(BaseDaq):
             read_task.timing.cfg_samp_clk_timing(
                 self.config.sample_rate,
                 sample_mode=AcquisitionType.CONTINUOUS,
-                samps_per_chan=self.config.ao_lead_samples * 4,
+                samps_per_chan=max(self.config.chunk_size, math.ceil(
+                    self.config.sample_rate * self.config.ai_driver_buffer_ms / 1000)),
             )
             reader = AnalogMultiChannelReader(read_task.in_stream)
-            input_queue: queue.Queue[InputBatch] = queue.Queue(maxsize=self.config.ao_lead_chunks * 2)
+            input_queue: queue.Queue[InputBatch] = queue.Queue(maxsize=max(
+                1, math.ceil(self.config.ai_queue_ms / self.config.processing_block_ms)))
             reader_stop = threading.Event()
             reader_errors: list[Exception] = []
             scheduler = FinitePulseAo(self.config, self.state, self.core.enqueue_ao_outcome)
@@ -4630,7 +4639,8 @@ class RealDaq(BaseDaq):
                 raise
 
             def ai_reader() -> None:
-                sample_index = 0
+                # NI sessions can restart while the core and recorder stay alive.
+                sample_index = session_first_index
                 buffer = np.empty((len(self.config.physical_ai_channels), self.config.chunk_size), dtype=np.float64)
                 try:
                     while not reader_stop.is_set() and self.state.snapshot().running:
@@ -4648,13 +4658,17 @@ class RealDaq(BaseDaq):
                         reader_errors.append(exc)
                         self.state.fault(f"AI reader failure: {type(exc).__name__}: {exc}")
 
+            session_first_index = self.core.sample_index
             reader_thread = threading.Thread(target=ai_reader, name="ai-reader", daemon=True)
             reader_thread.start()
             LOG.info("AO idle at startup; finite pulses only when armed")
 
             try:
                 while self.state.snapshot().running:
-                    if self.state.snapshot().hardware_revision != session_hardware_revision:
+                    snapshot = self.state.snapshot()
+                    if not snapshot.acquiring:
+                        return
+                    if snapshot.hardware_revision != session_hardware_revision:
                         LOG.info("Hardware routing changed; rebuilding NI AI/AO tasks")
                         return
                     try:
@@ -4663,11 +4677,14 @@ class RealDaq(BaseDaq):
                         if reader_errors:
                             raise RuntimeError(f"AI reader failure: {reader_errors[0]}") from reader_errors[0]
                         continue
+                    if not self.state.snapshot().acquiring:
+                        return
                     block_started = time.perf_counter_ns()
                     _, safe, esn_ms, _ = self.core.process(
                         batch.values,
                         sample_index=batch.sample_index,
                         ao_target_sample_index=batch.sample_index,
+                        finite_ao=True,
                     )
                     if self.state.snapshot().mode != "closed-loop":
                         safe = np.zeros_like(safe)
@@ -4690,6 +4707,10 @@ class RealDaq(BaseDaq):
                 scheduler.stop()
                 self.scheduler = None
                 self.request_safe_zero()
+                self.core.drain_ao_notifications()
+                snapshot = self.state.snapshot()
+                if not snapshot.acquiring and snapshot.fault is None:
+                    self.state.acknowledge_drain(snapshot.generation)
 
     def request_safe_zero(self) -> None:
         super().request_safe_zero()
@@ -4806,11 +4827,14 @@ class Watchdog:
                 LOG.critical("DAQ watchdog expired after %.3fs", age_s)
 
 
-def serializable_config(config: AppConfig) -> dict[str, Any]:
+def serializable_config(config: AppConfig, *, clocked_ao: bool = True) -> dict[str, Any]:
     result = dataclasses.asdict(dataclasses.replace(config, mock_replay_data=None))
     result["chunk_size"] = config.chunk_size
-    result["ao_lead_samples"] = config.ao_lead_samples
-    result["ao_deadline_samples"] = config.ao_deadline_samples
+    if clocked_ao:
+        result["ao_lead_samples"] = config.ao_lead_samples
+        result["ao_deadline_samples"] = config.ao_deadline_samples
+    else:
+        result.pop("ao_target_lead_ms")
     result["record_dir"] = str(config.record_dir)
     result["mock_replay"] = str(config.mock_replay) if config.mock_replay else None
     result.pop("mock_replay_data", None)
@@ -4874,10 +4898,7 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                 elif name == "set_stim":
                     stim_mode = str(command.get("stim_mode", state.snapshot().stim_mode))
                     gain = float(command.get("stim_gain", state.snapshot().stim_gain))
-                    max_gain = _SAFETY_DEFAULTS["max_command_v"]
-                    if state.snapshot().controller != "none" or stim_mode == "threshold_pulse":
-                        max_gain = pulse_amplitude_limit_v(config.safety, config.sample_rate)
-                    state.set_stim(stim_mode, gain, max_gain=max_gain)
+                    state.set_stim(stim_mode, gain)
                 elif name == "set_output_settings":
                     state.set_output_settings(
                         amplitude_v=float(command.get("amplitude_v")),
@@ -4886,10 +4907,6 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                         refractory_s=float(command.get("refractory_s")),
                     )
                 elif name == "set_armed":
-                    if bool(command.get("armed", False)):
-                        pulse_limit = pulse_amplitude_limit_v(config.safety, config.sample_rate)
-                        if state.snapshot().stim_gain > pulse_limit:
-                            raise ValueError(f"pulse amplitude exceeds configured safety limit ({pulse_limit:.3f} V)")
                     state.set_armed(bool(command.get("armed", False)))
                 elif name == "set_pulse_threshold":
                     state.set_pulse_threshold_std(float(command.get("pulse_threshold_std")))
@@ -5221,8 +5238,10 @@ async def main() -> int:
 
 async def run_application(args: argparse.Namespace, log_path: Path) -> int:
     config = config_from_args(args)
-    config.validate()
-    LOG.info("Configuration: %s", json.dumps(serializable_config(config), default=str))
+    replay_mode = config.mock_replay is not None
+    config.validate(clocked_ao=replay_mode)
+    effective_config = serializable_config(config, clocked_ao=replay_mode)
+    LOG.info("Configuration: %s", json.dumps(effective_config, default=str))
     if config.safety.allow_sustained_output_for_dry_test:
         LOG.warning(
             "DRY TEST MODE: sustained AO is allowed; use only with a scope or dummy load. "
@@ -5230,7 +5249,6 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         )
 
     esn = EsnRuntime(config.model_artifact, config)
-    replay_mode = config.mock_replay is not None
     if not replay_mode and esn.ready and not esn.production_eligible:
         LOG.warning(
             "MODEL VALIDATION PENDING: the selected ESN artifact is not marked "
@@ -5250,7 +5268,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
             for item in controller_definitions()
         },
         controller_settings=config.controller_settings,
-        pulse_max_amplitude_v=pulse_amplitude_limit_v(config.safety, config.sample_rate),
+        pulse_max_amplitude_v=config.safety.max_command_v,
         input_mapping_locked=False,
         trigger_duration_ms=config.trigger_duration_ms,
         trigger_polarity=config.trigger_polarity,
@@ -5272,7 +5290,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "is_acquiring": initial.acquiring, "stim_mode": initial.stim_mode,
         "stim_gain": initial.stim_gain,
         "pulse_amplitude_V": (initial.stim_gain if initial.controller != "none" else None),
-        "max_pulse_amplitude_V": pulse_amplitude_limit_v(config.safety, config.sample_rate),
+        "max_pulse_amplitude_V": config.safety.max_command_v,
         "pulse_threshold_std": initial.pulse_threshold_std,
         "pulse_window_sec": initial.pulse_window_sec,
         "pulse_polarity": initial.pulse_polarity, "armed": initial.armed,
@@ -5299,7 +5317,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
     metadata = {
         "application": "echoChamber.py",
         "run_log": log_path.name,
-        "configuration": serializable_config(config),
+        "configuration": effective_config,
         "esn_artifact": str(config.model_artifact),
         "esn_ready": esn.ready,
         "controller": config.controller,

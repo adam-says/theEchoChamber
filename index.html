@@ -387,12 +387,12 @@
                 <label>Input channel names</label>
                 <div class="numeric-fields">
                     <div class="numeric-field">
-                        <label for="channel-name-0">AI0 name</label>
-                        <input id="channel-name-0" type="text" maxlength="64" placeholder="AI0">
+                        <label for="channel-name-0">Input 1 name</label>
+                        <input id="channel-name-0" type="text" maxlength="64">
                     </div>
                     <div class="numeric-field">
-                        <label for="channel-name-1">AI1 name</label>
-                        <input id="channel-name-1" type="text" maxlength="64" placeholder="AI1">
+                        <label for="channel-name-1">Input 2 name</label>
+                        <input id="channel-name-1" type="text" maxlength="64">
                     </div>
                 </div>
                 <button id="apply-channel-names" onclick="applyChannelNames()">Apply channel names</button>
@@ -498,8 +498,8 @@
             };
         }
 
-        uplotAi0 = new uPlot(makeOpts("AI0 (mV)", "#3b82f6"), [[], []], document.getElementById("chart-ai0"));
-        uplotAi1 = new uPlot(makeOpts("AI1 (mV)", "#10b981"), [[], []], document.getElementById("chart-ai1"));
+        uplotAi0 = new uPlot(makeOpts("Input 1", "#3b82f6"), [[], []], document.getElementById("chart-ai0"));
+        uplotAi1 = new uPlot(makeOpts("Input 2", "#10b981"), [[], []], document.getElementById("chart-ai1"));
         function makeActivityOpts() {
             const opts = makeOpts("Controller activity (normalized z)", "#f59e0b");
             opts.series = [
@@ -579,11 +579,12 @@
         let controllerDiagnostics = {};
         let stimGain, maxPulseAmplitudeV, triggerDurationMs, triggerPolarity, triggerRefractoryS;
         let pulseThresholdStd, pulseWindowSec, pulsePolarity;
-        let channelNames = ['AI0', 'AI1'];
+        let channelNames = ['Input 1', 'Input 2'];
         let analysisChannelIndex = 0;
         let hardwareState = null;
         let inputMappingLocked = false;
         let isAcquiring = false;
+        let latestConfigGeneration = null;
         let isArmed = false;
         let transitionPending = false;
         let currentFault = null;
@@ -607,6 +608,7 @@
             ws = new WebSocket(`${protocol}://${host}:${port}`);
 
             ws.onopen = () => {
+                latestConfigGeneration = null;
                 editableFieldsInitialized = false;
                 let badge = document.getElementById("status");
                 badge.textContent = "CONNECTED";
@@ -642,6 +644,11 @@
                     let msg = JSON.parse(e.data);
 
                     const isCommandResult = msg.type === "command_result";
+                    if (typeof msg.config_generation === "number") {
+                        if (!isCommandResult && latestConfigGeneration !== null &&
+                            msg.config_generation < latestConfigGeneration) return;
+                        latestConfigGeneration = Math.max(latestConfigGeneration ?? 0, msg.config_generation);
+                    }
                     if (isCommandResult) {
                         if (!msg.ok) {
                             console.error("Command rejected:", msg.error);
@@ -699,8 +706,8 @@
                             }
                         });
                         const aiUnit = msg.ai_unit || "mV";
-                        uplotAi0.root.querySelector('.u-title').textContent = `${msg.channels[0]} (AI0) — ${aiUnit}`;
-                        uplotAi1.root.querySelector('.u-title').textContent = `${msg.channels[1]} (AI1) — ${aiUnit}`;
+                        uplotAi0.root.querySelector('.u-title').textContent = `${channelNames[0]} — ${aiUnit}`;
+                        uplotAi1.root.querySelector('.u-title').textContent = `${channelNames[1]} — ${aiUnit}`;
                     }
                     if (Number.isInteger(msg.analysis_channel)) analysisChannelIndex = msg.analysis_channel;
                     if (msg.hardware) {
@@ -725,7 +732,7 @@
                     }
                     updateButtonsVisually();
 
-                    if (isCommandResult) return;
+                    if (isCommandResult || !isAcquiring) return;
 
                     if (msg.fs) {
                         downsampledFS = msg.fs;
@@ -897,6 +904,10 @@
         }
 
         function populateHardwareFields() {
+            (hardwareState?.selected_ai || []).forEach((channel, index) => {
+                const input = document.getElementById(`channel-name-${index}`);
+                if (input) input.placeholder = channel.split('/').pop().toUpperCase();
+            });
             if (!hardwareState) return;
             const devices = hardwareState.devices || [];
             const deviceSelect = document.getElementById('hardware-device');

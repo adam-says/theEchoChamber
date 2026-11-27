@@ -15,6 +15,8 @@
     "analysis_channel_index": 0,
     "sample_rate_hz": 20000,
     "processing_block_ms": 5.0,
+    "ai_driver_buffer_ms": 400.0,
+    "ai_queue_ms": 200.0,
     "ao_target_lead_ms": 100.0,
     "stimulation_recovery_ms": 0.0,
     "ai_min_v": -10.0,

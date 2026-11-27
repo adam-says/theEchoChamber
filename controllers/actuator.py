@@ -348,7 +348,8 @@ class PulseActuator:
                 sample_rate_hz: float, armed: bool, validity_mask: np.ndarray,
                 amplitude_v: float = 0.0, generation: int, scheduler_lead_samples: int = 0,
                 latest_sample_index: int | None = None,
-                controller_id: str | None = None) -> ActuatorResult:
+                controller_id: str | None = None,
+                enforce_sample_interval: bool = True) -> ActuatorResult:
         valid = np.asarray(validity_mask, dtype=bool).reshape(-1)
         if valid.size != sample_count or sample_count < 0 or sample_rate_hz <= 0:
             raise ValueError("invalid actuator block timing or validity mask")
@@ -439,7 +440,8 @@ class PulseActuator:
                                          latest_sample_index=latest_used, controller_id=controller_id))
                 self._reset_rate_phase()
                 continue
-            if self.last_onset is not None and requested - self.last_onset < min_interval:
+            if (enforce_sample_interval and self.last_onset is not None
+                    and requested - self.last_onset < min_interval):
                 events.append(PulseEvent(pulse_id, requested, requested, requested, "rejected_refractory", generation,
                                          latest_sample_index=latest_used, controller_id=controller_id))
                 self._reset_rate_phase()
