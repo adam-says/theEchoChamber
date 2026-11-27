@@ -587,6 +587,7 @@
         let isAcquiring = false;
         let latestConfigGeneration = null;
         let isArmed = false;
+        let outputReady = false;
         let transitionPending = false;
         let currentFault = null;
         let shutdownRequested = false;
@@ -704,6 +705,7 @@
                     if (typeof msg.pulse_window_sec === "number") pulseWindowSec = msg.pulse_window_sec;
                     if (msg.pulse_polarity) pulsePolarity = msg.pulse_polarity;
                     if (typeof msg.armed === "boolean") isArmed = msg.armed;
+                    if (typeof msg.output_ready === "boolean") outputReady = msg.output_ready;
                     currentFault = msg.fault || null;
                     if (Array.isArray(msg.channels) && msg.channels.length === 2) {
                         channelNames = [String(msg.channels[0]), String(msg.channels[1])];
@@ -1017,6 +1019,7 @@
                 else if (selectedSpec?.requires_calibration && !controllerCalibrated) armReason = 'Waiting for baseline calibration.';
                 else if (transitionPending) armReason = 'Waiting for the output transition to finish.';
                 else if (stimMode === 'off' || stimGain <= 0) armReason = 'Set a non-zero trigger level in Advanced settings.';
+                else if (!outputReady) armReason = 'Waiting for the NI waveform to load.';
                 btnArm.textContent = isArmed ? 'Disarm Output' : 'Arm Output';
                 btnArm.className = isArmed ? 'active arm-on' : '';
                 btnArm.disabled = !isArmed && !!armReason;
@@ -1125,7 +1128,8 @@
             const button = document.getElementById(id);
             button.dataset.originalLabel ??= button.textContent;
             clearTimeout(applyFeedback.get(id));
-            button.textContent = msg.ok ? '✓ Applied' : 'Not applied';
+            button.textContent = !msg.ok ? 'Not applied'
+                : msg.saved_for_start ? '✓ Saved; loads on acquisition start' : '✓ Applied';
             applyFeedback.set(id, setTimeout(() => {
                 button.textContent = button.dataset.originalLabel;
                 applyFeedback.delete(id);

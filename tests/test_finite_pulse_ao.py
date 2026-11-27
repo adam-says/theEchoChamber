@@ -2,21 +2,26 @@ from types import SimpleNamespace
 from threading import Event, RLock
 
 import numpy as np
-import pytest
 
 import echoChamber as app
 
 
-@pytest.mark.parametrize("reuse", [False, True])
-def test_finite_ao_is_idle_until_armed_and_ends_at_zero(monkeypatch, reuse):
+def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
     calls = []
     completed = Event()
     rejected_interval = Event()
+    loaded = Event()
     now = [10.0]
     snapshot = SimpleNamespace(running=True, acquiring=True, mode="control",
                                armed=False, transition_pending=False, fault=None,
-                               generation=1, controller="test", trigger_refractory_s=0.5)
-    state = SimpleNamespace(snapshot=lambda: snapshot, _lock=RLock())
+                               generation=1, controller="test", trigger_refractory_s=0.5,
+                               waveform_key=(1.0, 0.1, "active_high"), output_ready=False)
+    def mark_loaded(key):
+        snapshot.output_ready = key is not None
+        if key is not None:
+            loaded.set()
+    state = SimpleNamespace(snapshot=lambda: snapshot, _lock=RLock(),
+                            mark_waveform_loaded=mark_loaded)
 
     class Task:
         def __init__(self, name):
@@ -61,29 +66,21 @@ def test_finite_ao_is_idle_until_armed_and_ends_at_zero(monkeypatch, reuse):
                         lambda *a, **k: SimpleNamespace(write_many_sample=write_waveform))
     monkeypatch.setattr(app, "time", SimpleNamespace(
         monotonic=lambda: now[0], perf_counter_ns=lambda: int(now[0] * 1e9)))
-    ao = app.FinitePulseAo(app.AppConfig(reuse_finite_ao=reuse), state, publish)
+    ao = app.FinitePulseAo(app.AppConfig(), state, publish)
     plan = app.SafetyAdmittedPulsePlan("p", 1, 0, 0, 0, np.ones(2))
     ao.start()
     try:
+        assert loaded.wait(2)
         ao.submit(plan)
-        assert calls == [0.0, "cancelled"]
+        assert calls == [0.0, {"sample_mode": "finite", "samps_per_chan": 3},
+                         [1.0, 1.0, 0.0], "cancelled"]
         snapshot.mode, snapshot.armed = "closed-loop", True
         ao.submit(plan)
         assert completed.wait(2)
-        assert calls[2:] == ([{"sample_mode": "finite", "samps_per_chan": 3},
-                              [1.0, 1.0, 0.0], "reserved", "start"]
-                             + (["stop"] if reuse else []) + ["committed"])
+        assert calls[4:] == ["reserved", "start", "stop", "committed"]
         # Wait for the worker to release its slot before testing the interval.
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
-        if reuse:
-            now[0] = 10.5
-            completed.clear()
-            ao.submit(plan)
-            assert completed.wait(2)
-            assert calls.count([1.0, 1.0, 0.0]) == 1
-            assert calls.count("start") == 2
-            return
         now[0] = 10.49
         ao.submit(plan)
         assert rejected_interval.wait(2)
@@ -95,5 +92,16 @@ def test_finite_ao_is_idle_until_armed_and_ends_at_zero(monkeypatch, reuse):
         ao.submit(plan)
         assert completed.wait(2)
         assert calls.count("start") == 2
+        assert calls.count([1.0, 1.0, 0.0]) == 1
+        assert ao._slot.acquire(timeout=2)
+        ao._slot.release()
+        snapshot.armed = False
+        snapshot.generation += 1
+        snapshot.output_ready = False
+        loaded.clear()
+        snapshot.waveform_key = (0.5, 0.15, "active_low")
+        assert loaded.wait(2)
+        assert calls.count("start") == 2
+        assert calls.count([-0.5, -0.5, -0.5, 0.0]) == 1
     finally:
         ao.stop()

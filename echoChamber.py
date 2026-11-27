@@ -196,7 +196,7 @@ class AppConfig:
     processing_block_ms: float = _ACQUISITION_DEFAULTS["processing_block_ms"]
     ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
     ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
-    reuse_finite_ao: bool = _ACQUISITION_DEFAULTS["reuse_finite_ao"]
+    measure_ai_backlog: bool = False
     ao_target_lead_ms: float = APP_DEFAULTS.value("clocked_mock", "ao_target_lead_ms")
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
@@ -360,6 +360,11 @@ class StateSnapshot:
     trigger_polarity: str = _TRIGGER_DEFAULTS["polarity"]
     trigger_refractory_s: float = _TRIGGER_DEFAULTS["refractory_s"]
     hardware_revision: int = 0
+    output_ready: bool = True
+
+    @property
+    def waveform_key(self) -> tuple[float, float, str]:
+        return self.stim_gain, self.trigger_duration_ms, self.trigger_polarity
 
 
 def state_message(snapshot: StateSnapshot) -> dict[str, Any]:
@@ -388,6 +393,7 @@ def state_message(snapshot: StateSnapshot) -> dict[str, Any]:
         "trigger_duration_ms": snapshot.trigger_duration_ms,
         "trigger_polarity": snapshot.trigger_polarity,
         "trigger_refractory_s": snapshot.trigger_refractory_s,
+        "output_ready": snapshot.output_ready,
     }
 
 
@@ -402,7 +408,8 @@ class RuntimeState:
                  input_mapping_locked: bool = False,
                  trigger_duration_ms: float = _TRIGGER_DEFAULTS["duration_ms"],
                  trigger_polarity: str = _TRIGGER_DEFAULTS["polarity"],
-                 trigger_refractory_s: float = _TRIGGER_DEFAULTS["refractory_s"]) -> None:
+                 trigger_refractory_s: float = _TRIGGER_DEFAULTS["refractory_s"],
+                 finite_output: bool = False) -> None:
         self._lock = threading.RLock()
         self._running = True
         self._acquiring = not start_paused
@@ -410,6 +417,8 @@ class RuntimeState:
         self._mode = "control"
         self._stim_mode = "off"
         self._stim_gain = 0.0
+        self.finite_output = finite_output
+        self._loaded_waveform_key = None
         self._pulse_threshold_std = pulse_threshold_std
         self._pulse_window_sec = pulse_window_sec
         self._pulse_polarity = pulse_polarity
@@ -472,7 +481,14 @@ class RuntimeState:
                 self._trigger_polarity,
                 self._trigger_refractory_s,
                 self._hardware_revision,
+                not self.finite_output or self._loaded_waveform_key == (
+                    self._stim_gain, self._trigger_duration_ms, self._trigger_polarity),
             )
+
+    def mark_waveform_loaded(self, key: tuple[float, float, str] | None) -> None:
+        with self._lock:
+            if key is None or key == self.snapshot().waveform_key:
+                self._loaded_waveform_key = key
 
     def set_output_settings(self, *, amplitude_v: float, duration_ms: float,
                             polarity: str, refractory_s: float) -> None:
@@ -490,6 +506,8 @@ class RuntimeState:
         with self._lock:
             if self._armed:
                 raise ValueError("disarm output before changing trigger settings")
+            if (amplitude_v, duration_ms, polarity) != self.snapshot().waveform_key:
+                self._loaded_waveform_key = None
             changed = (float(amplitude_v), float(duration_ms), polarity, float(refractory_s)) != (
                 self._stim_gain, self._trigger_duration_ms, self._trigger_polarity,
                 self._trigger_refractory_s)
@@ -556,6 +574,8 @@ class RuntimeState:
             return changed
 
     def set_stim(self, stim_mode: str, gain: float, max_gain: float | None = None) -> None:
+        if self.finite_output:
+            raise ValueError("change trigger settings in Advanced Settings")
         if stim_mode not in VALID_STIM_MODES:
             raise ValueError(f"invalid stimulation mode: {stim_mode}")
         if max_gain is None:
@@ -591,6 +611,8 @@ class RuntimeState:
                     raise ValueError(f"cannot arm stimulation while {self._controller} is unavailable")
                 if self._transition_pending:
                     raise ValueError("wait for output drain to complete before arming")
+                if not self.snapshot().output_ready:
+                    raise ValueError("wait for the NI waveform to load before arming")
                 settings_revision = self._settings_revisions.get(self._controller, 0)
                 installed_revision = self._installed_settings_revisions.get(self._controller, 0)
                 if installed_revision < settings_revision:
@@ -3016,6 +3038,7 @@ class AsyncUiProcessingCore(ProcessingCore):
                     "trigger_duration_ms": snapshot.trigger_duration_ms,
                     "trigger_polarity": snapshot.trigger_polarity,
                     "trigger_refractory_s": snapshot.trigger_refractory_s,
+                    "output_ready": snapshot.output_ready,
                     "armed": snapshot.armed,
                     "fs": self.config.sample_rate / self.config.visual_downsample,
                     "sample_rate_hz": self.config.sample_rate,
@@ -4443,6 +4466,7 @@ class InputBatch:
     values: np.ndarray
     read_ms: float
     received_ns: int
+    unread_samples: int | None = None
 
 
 class FinitePulseAo:
@@ -4456,7 +4480,7 @@ class FinitePulseAo:
         self._safe = threading.Event()
         self._last_start = None
         self._cached_task = contextlib.ExitStack()
-        self._cached_generation = None
+        self._cached_key = None
         self._cached_waveform = None
         self._cached_handle = None
         self._thread = threading.Thread(target=self._run, name="finite-ao", daemon=True)
@@ -4472,7 +4496,8 @@ class FinitePulseAo:
             task.write(0.0, auto_start=True)
 
     def _clear_cached_task(self):
-        self._cached_generation = self._cached_waveform = self._cached_handle = None
+        self._cached_key = self._cached_waveform = self._cached_handle = None
+        self.state.mark_waveform_loaded(None)
         self._cached_task.close()
 
     def _load_waveform(self, task, samples):
@@ -4481,34 +4506,37 @@ class FinitePulseAo:
         task.timing.cfg_samp_clk_timing(
             self.config.sample_rate, sample_mode=AcquisitionType.FINITE,
             samps_per_chan=waveform.size)
-        task.out_stream.regen_mode = (
-            RegenerationMode.ALLOW_REGENERATION if self.config.reuse_finite_ao
-            else RegenerationMode.DONT_ALLOW_REGENERATION)
+        task.out_stream.regen_mode = RegenerationMode.ALLOW_REGENERATION
         writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
         begin = time.perf_counter_ns()
         if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
             raise RuntimeError("NI accepted only part of the finite pulse")
         return begin, time.perf_counter_ns()
 
-    @contextlib.contextmanager
-    def _prepared_task(self, plan):
-        if not self.config.reuse_finite_ao:
-            with nidaqmx.Task("echo-chamber-ao-pulse") as task:
-                yield task, self._load_waveform(task, plan.waveform_v), False
-            return
-        if (self._cached_handle is not None and self._cached_generation == plan.generation
-                and np.array_equal(self._cached_waveform, plan.waveform_v)):
-            yield self._cached_handle, (None, None), True
+    def _prepare_waveform(self, snapshot):
+        key = snapshot.waveform_key
+        if key == self._cached_key:
+            if not snapshot.output_ready:
+                self.state.mark_waveform_loaded(key)
             return
         self._clear_cached_task()
+        amplitude, duration_ms, polarity = key
+        if not amplitude:
+            self._cached_key = key
+            self.state.mark_waveform_loaded(key)
+            return
+        size = max(1, round(duration_ms * self.config.sample_rate / 1000))
+        samples = np.full(size, amplitude if polarity == "active_high" else -amplitude)
         with contextlib.ExitStack() as stack:
             task = stack.enter_context(nidaqmx.Task("echo-chamber-ao-pulse"))
-            timing = self._load_waveform(task, plan.waveform_v)
+            begin, end = self._load_waveform(task, samples)
             self._cached_task = stack.pop_all()
             self._cached_handle = task
-            self._cached_generation = plan.generation
-            self._cached_waveform = plan.waveform_v.copy()
-        yield task, timing, False
+            self._cached_key = key
+            self._cached_waveform = samples
+        self.state.mark_waveform_loaded(key)
+        LOG.info("Finite AO waveform loaded: level=%g V duration=%g ms polarity=%s upload_ms=%.3f",
+                 amplitude, duration_ms, polarity, (end - begin) / 1e6)
 
     def start(self):
         self._zero()
@@ -4535,27 +4563,33 @@ class FinitePulseAo:
             plan.source_onset_sample_index, plan.target_onset_sample_index,
             plan.latest_sample_index, controller))
 
-    def submit(self, plan, *, received_ns=None, processing_started_ns=None):
+    def submit(self, plan, *, received_ns=None, processing_started_ns=None, unread_samples=None):
         submitted_ns = time.perf_counter_ns()
         snapshot = self.state.snapshot()
         if not self._allowed(snapshot, plan.generation) or not self._slot.acquire(blocking=False):
             self._outcome(plan, snapshot.controller, "cancelled", "finite AO busy or not armed")
             return
         self._pending.put_nowait((plan, snapshot.controller, received_ns,
-                                  processing_started_ns, submitted_ns))
+                                  processing_started_ns, submitted_ns, unread_samples))
 
     def _run(self):
         while not self._stop.is_set() or not self._pending.empty():
             try:
-                plan, controller, received_ns, processing_started_ns, submitted_ns = self._pending.get(timeout=0.005)
+                plan, controller, received_ns, processing_started_ns, submitted_ns, unread_samples = (
+                    self._pending.get(timeout=0.005))
             except queue.Empty:
                 snapshot = self.state.snapshot()
-                if self._cached_handle is not None and not self._allowed(snapshot, self._cached_generation):
-                    try:
+                try:
+                    if self._safe.is_set() or snapshot.fault is not None or not snapshot.acquiring:
+                        if self._cached_key is not None:
+                            self._clear_cached_task()
+                    elif not snapshot.armed:
+                        self._prepare_waveform(snapshot)
+                except Exception as exc:
+                    self.state.fault(f"Could not prepare finite AO waveform: {exc}")
+                    LOG.exception("Could not prepare finite AO waveform")
+                    with contextlib.suppress(Exception):
                         self._clear_cached_task()
-                    except Exception:
-                        LOG.exception("Could not close preloaded AO task")
-                        self.state.fault("Could not close preloaded AO task")
                 if snapshot.transition_pending and snapshot.fault is None:
                     self.state.acknowledge_drain(snapshot.generation)
                 continue
@@ -4566,36 +4600,39 @@ class FinitePulseAo:
             status, reason = "cancelled", "finite AO disarmed before start"
             try:
                 if self._allowed(self.state.snapshot(), plan.generation):
-                    with self._prepared_task(plan) as (task, (upload_ns, uploaded_ns), reused):
-                        with self.state._lock:
-                            snapshot = self.state.snapshot()
-                            if not self._allowed(snapshot, plan.generation):
-                                continue
-                            if (self._last_start is not None and
-                                    time.monotonic() - self._last_start < snapshot.trigger_refractory_s):
-                                reason = "finite AO minimum onset-to-onset interval"
-                                continue
-                            self._outcome(plan, controller, "reserved", "finite AO start pending")
-                            launched = True  # Start failure may leave output status unknown.
-                            start_ns = time.perf_counter_ns()
-                            task.start()
-                            started_ns = time.perf_counter_ns()
-                            # Host-side onset proxy; only loopback can measure the edge.
-                            self._last_start = time.monotonic()
-                        if launched:
-                            deadline = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate + 0.5
-                            while not task.is_task_done():
-                                if not self._allowed(self.state.snapshot(), plan.generation):
-                                    task.stop()
-                                    status, reason = "write_unknown", "finite pulse interrupted"
-                                    break
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError("finite AO pulse did not complete")
-                                time.sleep(0.001)
-                            else:
-                                if self.config.reuse_finite_ao:
-                                    task.stop()
-                                status, reason = "committed", "NI finite task completed; physical onset unmeasured"
+                    with self.state._lock:
+                        snapshot = self.state.snapshot()
+                        if not self._allowed(snapshot, plan.generation):
+                            continue
+                        if (self._last_start is not None and
+                                time.monotonic() - self._last_start < snapshot.trigger_refractory_s):
+                            reason = "finite AO minimum onset-to-onset interval"
+                            continue
+                        task = self._cached_handle
+                        if (task is None or self._cached_key != snapshot.waveform_key
+                                or not np.array_equal(self._cached_waveform, plan.waveform_v)):
+                            raise RuntimeError("pulse does not match the loaded Advanced Settings waveform")
+                        reused = True
+                        self._outcome(plan, controller, "reserved", "finite AO start pending")
+                        launched = True  # Start failure may leave output status unknown.
+                        start_ns = time.perf_counter_ns()
+                        task.start()
+                        started_ns = time.perf_counter_ns()
+                        # Host-side onset proxy; only loopback can measure the edge.
+                        self._last_start = time.monotonic()
+                    if launched:
+                        deadline = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate + 0.5
+                        while not task.is_task_done():
+                            if not self._allowed(self.state.snapshot(), plan.generation):
+                                task.stop()
+                                status, reason = "write_unknown", "finite pulse interrupted"
+                                break
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("finite AO pulse did not complete")
+                            time.sleep(0.001)
+                        else:
+                            task.stop()
+                            status, reason = "committed", "NI finite task completed; physical onset unmeasured"
             except Exception as exc:
                 status = "write_unknown" if launched else "cancelled"
                 reason = f"finite AO failed: {exc}"
@@ -4603,7 +4640,7 @@ class FinitePulseAo:
                 LOG.exception("Finite AO pulse failed")
             finally:
                 try:
-                    if status != "committed":
+                    if status == "write_unknown" or self.state.snapshot().fault is not None:
                         try:
                             self._clear_cached_task()
                         finally:
@@ -4620,10 +4657,10 @@ class FinitePulseAo:
                             "AO timing pulse=%s source_sample=%d status=%s "
                             "ai_received_ns=%s processing_started_ns=%s submitted_ns=%s "
                             "worker_picked_ns=%s upload_begin_ns=%s upload_end_ns=%s "
-                            "ni_start_begin_ns=%s ni_start_end_ns=%s reused=%s",
+                            "ni_start_begin_ns=%s ni_start_end_ns=%s reused=%s ai_unread_samples=%s",
                             plan.pulse_id, plan.source_onset_sample_index, status,
                             received_ns, processing_started_ns, submitted_ns,
-                            picked_ns, upload_ns, uploaded_ns, start_ns, started_ns, reused,
+                            picked_ns, upload_ns, uploaded_ns, start_ns, started_ns, reused, unread_samples,
                         )
         try:
             self._clear_cached_task()
@@ -4726,8 +4763,10 @@ class RealDaq(BaseDaq):
                             timeout=max(1.0, 4 * self.config.chunk_size / self.config.sample_rate),
                         )
                         received_ns = time.perf_counter_ns()
+                        unread_samples = (int(read_task.in_stream.avail_samp_per_chan)
+                                          if self.config.measure_ai_backlog else None)
                         batch = InputBatch(sample_index, buffer.copy(),
-                                           (received_ns - started) / 1e6, received_ns)
+                                           (received_ns - started) / 1e6, received_ns, unread_samples)
                         sample_index += self.config.chunk_size
                         input_queue.put(batch, timeout=0.1)
                 except Exception as exc:
@@ -4763,7 +4802,8 @@ class RealDaq(BaseDaq):
                         ao_target_sample_index=batch.sample_index,
                         finite_ao=True,
                         submit_pulse=lambda plan: scheduler.submit(
-                            plan, received_ns=batch.received_ns, processing_started_ns=block_started),
+                            plan, received_ns=batch.received_ns, processing_started_ns=block_started,
+                            unread_samples=batch.unread_samples),
                     )
                     if self.state.snapshot().mode != "closed-loop":
                         safe = np.zeros_like(safe)
@@ -4983,8 +5023,26 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                         polarity=str(command.get("polarity", "")),
                         refractory_s=float(command.get("refractory_s")),
                     )
+                    if state.finite_output:
+                        deadline = time.monotonic() + 2.0
+                        while True:
+                            output = state.snapshot()
+                            if output.fault:
+                                raise RuntimeError(output.fault)
+                            if not output.acquiring:
+                                response_extra["saved_for_start"] = True
+                                break
+                            if output.output_ready:
+                                break
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError("NI waveform has not finished loading")
+                            await asyncio.sleep(0.01)
                 elif name == "set_armed":
-                    state.set_armed(bool(command.get("armed", False)))
+                    requested_ns = time.perf_counter_ns()
+                    armed = bool(command.get("armed", False))
+                    state.set_armed(armed)
+                    LOG.info("AO arming command armed=%s requested_ns=%d applied_ns=%d",
+                             armed, requested_ns, time.perf_counter_ns())
                 elif name == "set_pulse_threshold":
                     state.set_pulse_threshold_std(float(command.get("pulse_threshold_std")))
                 elif name == "set_pulse_window":
@@ -5242,8 +5300,8 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         ao_command_gain_v_per_esn_unit=ao_command_gain,
         sample_rate=args.sample_rate,
         processing_block_ms=args.processing_block_ms,
+        measure_ai_backlog=args.measure_ai_backlog,
         ao_target_lead_ms=args.ao_target_lead_ms,
-        reuse_finite_ao=args.reuse_finite_ao,
         passthrough_dc_block_hz=args.passthrough_dc_block_hz,
         pulse_threshold_std=args.pulse_threshold_std,
         pulse_window_sec=args.pulse_window_sec,
@@ -5351,6 +5409,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         trigger_duration_ms=config.trigger_duration_ms,
         trigger_polarity=config.trigger_polarity,
         trigger_refractory_s=config.trigger_refractory_s,
+        finite_output=not replay_mode,
     )
     telemetry = Telemetry()
     hub = UiHub(config.ui_queue_packets)
@@ -5375,6 +5434,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "trigger_duration_ms": initial.trigger_duration_ms,
         "trigger_polarity": initial.trigger_polarity,
         "trigger_refractory_s": initial.trigger_refractory_s,
+        "output_ready": initial.output_ready,
         "fault": initial.fault, "esn_ready": initial.esn_ready,
         "channels": list(initial.electrode_labels), "analysis_channel": initial.analysis_channel_index,
         "fs": config.sample_rate / config.visual_downsample,
@@ -5403,7 +5463,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "esn_error": esn.error,
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
         "ao_scheduler": "simulated-clocked" if replay_mode else "finite-on-demand",
-        "ao_reuse_finite_task": config.reuse_finite_ao and not replay_mode,
+        "ao_reuse_finite_task": not replay_mode,
         "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }
     recorder = H5Recorder(config, metadata)

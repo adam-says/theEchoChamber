@@ -17,7 +17,6 @@
     "processing_block_ms": 10.0,
     "ai_driver_buffer_ms": 400.0,
     "ai_queue_ms": 200.0,
-    "reuse_finite_ao": false,
     "stimulation_recovery_ms": 0.0,
     "ai_min_v": -10.0,
     "ai_max_v": 10.0,
