@@ -7,6 +7,7 @@
     "record_dir": "recordings"
   },
   "acquisition": {
+    "device": null,
     "ai_channels": ["ai0", "ai1"],
     "ao_channel": "ao0",
     "amplifier_gain": [10.0, 10.0],
@@ -30,7 +31,7 @@
   "trigger": {
     "duration_ms": 5.0,
     "polarity": "active_high",
-    "refractory_s": 0.5
+    "refractory_s": 0.01
   },
   "recording": {
     "logger_queue_blocks": 2000,

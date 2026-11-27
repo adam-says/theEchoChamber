@@ -85,6 +85,7 @@ except (ImportError, OSError):
 
 
 LOG = logging.getLogger("echoChamber")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(threadName)s %(message)s"
 BASE_DIR: Final = Path(__file__).resolve().parent
 ESN_ARTIFACT: Final = APP_DEFAULTS.path("model_artifact")
 DEFAULT_MOCK_REPLAY: Final = APP_DEFAULTS.path("mock_replay")
@@ -173,7 +174,7 @@ def pulse_amplitude_limit_v(safety: SafetyConfig, sample_rate_hz: int,
 
 @dataclass(frozen=True)
 class AppConfig:
-    device: str = ""
+    device: str = _ACQUISITION_DEFAULTS["device"] or ""
     ai_channels: tuple[str, str] = tuple(_ACQUISITION_DEFAULTS["ai_channels"])
     ao_channel: str = _ACQUISITION_DEFAULTS["ao_channel"]
     hardware_inventory: tuple[DeviceInfo, ...] = ()
@@ -1223,13 +1224,14 @@ class H5Recorder:
                 self._data_path.unlink()
             self._file = h5py.File(self._data_path, "x", libver="latest")
             meta = dict(self.metadata)
+            finite_ao = meta.get("ao_scheduler") == "finite-on-demand"
             meta.update({
                 "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "data_file": self._data_path.name,
                 "format": "Echo Chamber HDF5 v6; armed-mode controller configuration events",
                 "format_tag": H5_FORMAT_TAG,
-                "ao_pipeline_delay_samples": self.config.ao_lead_samples,
-                "ao_pipeline_delay_seconds": self.config.ao_lead_samples / self.config.sample_rate,
+                "ao_pipeline_delay_samples": None if finite_ao else self.config.ao_lead_samples,
+                "ao_pipeline_delay_seconds": None if finite_ao else self.config.ao_lead_samples / self.config.sample_rate,
                 "lfp_scaling": {
                     "formula": "electrode_mV = ai_raw_V * 1000 / amplifier_gain",
                     "amplifier_gain": list(self.config.amplifier_gain),
@@ -2214,6 +2216,7 @@ class ProcessingCore:
         self._feedback = ActuatorFeedback(True, "initial", armed=False)
         self._last_controller_generation = -1
         self._last_diagnostics: dict[str, Any] = {}
+        self._recording_settings_cache: tuple[StateSnapshot, str] | None = None
         self._stimulated_intervals: list[tuple[int, int]] = []
         self._active_controller = initial_state.controller
         self._feature_signature: Optional[tuple[Any, ...]] = None
@@ -2806,7 +2809,38 @@ class ProcessingCore:
             self._last_source_end = source_sample_index + self.config.chunk_size
 
         if snapshot.recording and snapshot.acquiring:
-            armed_settings = {
+            self.recorder.submit(RecordBlock(
+                source_sample_index, command_target_index, recording_ai.copy(), raw.copy(), model_esn.copy(),
+                pulse_threshold.copy(), pulse_peak.copy(), pulse_fired.copy(), safe.copy(),
+                actual_stim.copy() if actual_stim is not None else None,
+                snapshot.armed,
+                float(snapshot.armed),
+                electrode_lfp_mv.copy(), snapshot.controller, snapshot.generation, diagnostics,
+                self._recording_settings_json(snapshot),
+            ))
+        self._last_diagnostics = diagnostics
+        if snapshot.acquiring:
+            self._feature_signature = feature_signature
+            self._source_interpretation_signature = source_interpretation_signature
+            self._observed_calibration_epoch = snapshot.calibration_epoch
+
+        # Display-only proposed trigger waveform.
+        preview = controller_preview if snapshot.controller != "none" else np.full_like(safe, np.nan)
+        threshold_preview = np.full_like(safe, np.nan)
+        self._input_source_kind = ("electrode_mV" if input_is_electrode_mV else "ni_ai_raw_V")
+        self._ui_input_signature = (
+            tuple(snapshot.electrode_labels), int(snapshot.analysis_channel_index), labels, roles,
+            int(input_analysis_channel), self._input_source_kind,
+        )
+        self._publish_ui(electrode_lfp_mv, safe, preview, threshold_preview, snapshot, safety_reason)
+        self.sample_index = source_sample_index + self.config.chunk_size
+        return raw, safe, esn_ms, safety_reason
+
+    def _recording_settings_json(self, snapshot: StateSnapshot) -> str:
+        cached = self._recording_settings_cache
+        if cached is not None and cached[0] == snapshot:
+            return cached[1]
+        armed_settings = {
                 "controller": snapshot.controller,
                 "analysis_channel": snapshot.analysis_channel_index,
                 "analysis_channel_name": snapshot.electrode_labels[snapshot.analysis_channel_index],
@@ -2822,34 +2856,10 @@ class ProcessingCore:
                     "polarity": snapshot.trigger_polarity,
                     "minimum_interval_s": snapshot.trigger_refractory_s,
                 },
-            }
-            self.recorder.submit(RecordBlock(
-                source_sample_index, command_target_index, recording_ai.copy(), raw.copy(), model_esn.copy(),
-                pulse_threshold.copy(), pulse_peak.copy(), pulse_fired.copy(), safe.copy(),
-                actual_stim.copy() if actual_stim is not None else None,
-                snapshot.armed,
-                float(snapshot.armed),
-                electrode_lfp_mv.copy(), snapshot.controller, snapshot.generation, diagnostics,
-                json.dumps(armed_settings, sort_keys=True, separators=(",", ":")),
-            ))
-        self._last_diagnostics = diagnostics
-        if snapshot.acquiring:
-            self._feature_signature = feature_signature
-            self._source_interpretation_signature = source_interpretation_signature
-            self._observed_calibration_epoch = snapshot.calibration_epoch
-
-        # Display-only proposed trigger waveform. Physical AO remains exactly
-        # zero until output is explicitly armed.
-        preview = controller_preview if snapshot.controller != "none" else np.full_like(safe, np.nan)
-        threshold_preview = np.full_like(safe, np.nan)
-        self._input_source_kind = ("electrode_mV" if input_is_electrode_mV else "ni_ai_raw_V")
-        self._ui_input_signature = (
-            tuple(snapshot.electrode_labels), int(snapshot.analysis_channel_index), labels, roles,
-            int(input_analysis_channel), self._input_source_kind,
-        )
-        self._publish_ui(electrode_lfp_mv, safe, preview, threshold_preview, snapshot, safety_reason)
-        self.sample_index = source_sample_index + self.config.chunk_size
-        return raw, safe, esn_ms, safety_reason
+        }
+        encoded = json.dumps(armed_settings, sort_keys=True, separators=(",", ":"))
+        self._recording_settings_cache = (snapshot, encoded)
+        return encoded
 
     def _publish_ui(self, ai: np.ndarray, ao: np.ndarray, preview: np.ndarray, threshold: np.ndarray,
                     snapshot: StateSnapshot,
@@ -4281,10 +4291,11 @@ class ScheduledAo:
                                             "reserved pulse range replaced with safe zeros"))
                                 reserved = []
                             write_started = time.perf_counter_ns()
+                            waveform = np.concatenate(refill)
+                            total_samples = waveform.size
                             try:
-                                written_value = writer.write_many_sample(np.concatenate(refill), timeout=0.5)
+                                written_value = writer.write_many_sample(waveform, timeout=0.5)
                             except Exception as write_error:
-                                total_samples = sum(np.asarray(block).size for block in refill)
                                 reported = self._reported_written_count(write_error, total_samples)
                                 if reported is None:
                                     reported = 0
@@ -4294,10 +4305,9 @@ class ScheduledAo:
                                                     f"{type(write_error).__name__}"),
                                 )
                                 if reported:
-                                    written_prefix = np.concatenate(refill).reshape(-1)[:reported]
+                                    written_prefix = waveform[:reported]
                                     self.drain_barrier.committed_samples(first_target * chunk, written_prefix)
                                 raise
-                            total_samples = sum(np.asarray(block).size for block in refill)
                             if (isinstance(written_value, (bool, np.bool_))
                                     or not isinstance(written_value, (int, np.integer))):
                                 written_count = -1
@@ -4313,7 +4323,7 @@ class ScheduledAo:
                                     unknown_reason="NI writer returned a short sample count; remainder state unknown",
                                 )
                                 if written_count:
-                                    written_prefix = np.concatenate(refill).reshape(-1)[:written_count]
+                                    written_prefix = waveform[:written_count]
                                     self.drain_barrier.committed_samples(first_target * chunk, written_prefix)
                                 self.state.fault(
                                     f"NI writer accepted {written_count} of {total_samples} requested samples")
@@ -4321,7 +4331,7 @@ class ScheduledAo:
                                     f"NI writer accepted {written_count} of {total_samples} requested samples")
                             write_ms = (time.perf_counter_ns() - write_started) / 1e6
                             self.drain_barrier.committed_samples(
-                                first_target * chunk, np.concatenate(refill).reshape(-1))
+                                first_target * chunk, waveform)
                             self._settle_reserved_write(reserved, first_target, chunk, total_samples)
                             for _, _, _, events in reserved:
                                 for event in events:
@@ -4421,12 +4431,131 @@ class InputBatch:
     read_ms: float
 
 
+class FinitePulseAo:
+    """One finite pulse at a time. Only this worker touches the NI output."""
+
+    def __init__(self, config, state, publish):
+        self.config, self.state, self.publish = config, state, publish
+        self._pending = queue.Queue(maxsize=1)
+        self._slot = threading.BoundedSemaphore(1)
+        self._stop = threading.Event()
+        self._safe = threading.Event()
+        self._last_start = None
+        self._thread = threading.Thread(target=self._run, name="finite-ao", daemon=True)
+
+    def _channel(self, task):
+        limit = self.config.safety.max_command_v
+        task.ao_channels.add_ao_voltage_chan(
+            self.config.physical_ao_channel, min_val=-limit, max_val=limit)
+
+    def _zero(self):
+        with nidaqmx.Task("echo-chamber-ao-idle") as task:
+            self._channel(task)
+            task.write(0.0, auto_start=True)
+
+    def start(self):
+        self._zero()
+        self._thread.start()
+
+    def request_safe_zero(self):
+        self._safe.set()
+
+    def stop(self):
+        self.request_safe_zero()
+        self._stop.set()
+        self._thread.join()
+
+    def _allowed(self, state, generation):
+        return (not self._safe.is_set() and state.running and state.acquiring
+                and state.mode == "closed-loop" and state.armed
+                and not state.transition_pending and state.fault is None
+                and state.generation == generation)
+
+    def _outcome(self, plan, controller, status, reason):
+        self.publish(PulseAoOutcome(
+            plan.pulse_id, plan.generation, plan.target_onset_sample_index,
+            plan.target_onset_sample_index + plan.waveform_v.size, status, reason,
+            plan.source_onset_sample_index, plan.target_onset_sample_index,
+            plan.latest_sample_index, controller))
+
+    def submit(self, plan):
+        snapshot = self.state.snapshot()
+        if not self._allowed(snapshot, plan.generation) or not self._slot.acquire(blocking=False):
+            self._outcome(plan, snapshot.controller, "cancelled", "finite AO busy or not armed")
+            return
+        self._pending.put_nowait((plan, snapshot.controller))
+
+    def _run(self):
+        while not self._stop.is_set() or not self._pending.empty():
+            try:
+                plan, controller = self._pending.get(timeout=0.005)
+            except queue.Empty:
+                snapshot = self.state.snapshot()
+                if snapshot.transition_pending and snapshot.fault is None:
+                    self.state.acknowledge_drain(snapshot.generation)
+                continue
+            launched = False
+            status, reason = "cancelled", "finite AO disarmed before start"
+            try:
+                if self._allowed(self.state.snapshot(), plan.generation):
+                    with nidaqmx.Task("echo-chamber-ao-pulse") as task:
+                        self._channel(task)
+                        waveform = np.append(plan.waveform_v, 0.0)
+                        task.timing.cfg_samp_clk_timing(
+                            self.config.sample_rate, sample_mode=AcquisitionType.FINITE,
+                            samps_per_chan=waveform.size)
+                        task.out_stream.regen_mode = RegenerationMode.DONT_ALLOW_REGENERATION
+                        writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
+                        if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
+                            raise RuntimeError("NI accepted only part of the finite pulse")
+                        with self.state._lock:
+                            snapshot = self.state.snapshot()
+                            if not self._allowed(snapshot, plan.generation):
+                                continue
+                            if (self._last_start is not None and
+                                    time.monotonic() - self._last_start < snapshot.trigger_refractory_s):
+                                reason = "finite AO minimum onset-to-onset interval"
+                                continue
+                            self._outcome(plan, controller, "reserved", "finite AO start pending")
+                            launched = True  # Start failure may leave output status unknown.
+                            task.start()
+                            # Host-side onset proxy; only loopback can measure the edge.
+                            self._last_start = time.monotonic()
+                        if launched:
+                            deadline = time.monotonic() + waveform.size / self.config.sample_rate + 0.5
+                            while not task.is_task_done():
+                                if not self._allowed(self.state.snapshot(), plan.generation):
+                                    task.stop()
+                                    status, reason = "write_unknown", "finite pulse interrupted"
+                                    break
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError("finite AO pulse did not complete")
+                                time.sleep(0.001)
+                            else:
+                                status, reason = "committed", "NI finite task completed; physical onset unmeasured"
+            except Exception as exc:
+                status = "write_unknown" if launched else "cancelled"
+                reason = f"finite AO failed: {exc}"
+                self.state.fault(reason)
+                LOG.exception("Finite AO pulse failed")
+            finally:
+                try:
+                    if launched and status != "committed":
+                        self._zero()
+                except Exception as exc:
+                    self.state.fault(f"Could not return finite AO to zero: {exc}")
+                    LOG.exception("Could not return finite AO to zero")
+                finally:
+                    self._outcome(plan, controller, status, reason)
+                    self._slot.release()
+
+
 class RealDaq(BaseDaq):
     """Independent AI reader, processor, and proactive AO scheduling pipeline."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.scheduler: Optional[ScheduledAo] = None
+        self.scheduler: Optional[FinitePulseAo] = None
 
     def preflight(self) -> dict[str, Any]:
         if not HAS_NIDAQMX:
@@ -4489,15 +4618,16 @@ class RealDaq(BaseDaq):
             input_queue: queue.Queue[InputBatch] = queue.Queue(maxsize=self.config.ao_lead_chunks * 2)
             reader_stop = threading.Event()
             reader_errors: list[Exception] = []
-            scheduler = ScheduledAo(self.config, self.state, read_task.triggers.start_trigger.term,
-                                    self.core.recorder, self.core.commit_actuator_event,
-                                    self.core.record_ao_outcome,
-                                    pulse_outcome=self.core.enqueue_ao_outcome)
-            self.scheduler = scheduler
-            self.core.set_local_account_sink(scheduler.enqueue_local_account)
+            scheduler = FinitePulseAo(self.config, self.state, self.core.enqueue_ao_outcome)
+            self.core.set_local_account_sink(None)
             scheduler.start()
-            read_task.start()
-            scheduler.notify_clock_started()
+            self.scheduler = scheduler
+            try:
+                read_task.start()
+            except BaseException:
+                scheduler.stop()
+                self.scheduler = None
+                raise
 
             def ai_reader() -> None:
                 sample_index = 0
@@ -4520,39 +4650,29 @@ class RealDaq(BaseDaq):
 
             reader_thread = threading.Thread(target=ai_reader, name="ai-reader", daemon=True)
             reader_thread.start()
-            LOG.info(
-                "AO pipeline started: chunk=%d samples (%.1f ms), target lead=%d samples (%.1f ms), derived deadline=%.1f ms",
-                self.config.chunk_size,
-                1_000 * self.config.chunk_size / self.config.sample_rate,
-                self.config.ao_lead_samples,
-                self.config.ao_target_lead_ms,
-                1_000 * self.config.ao_deadline_samples / self.config.sample_rate,
-            )
+            LOG.info("AO idle at startup; finite pulses only when armed")
 
             try:
                 while self.state.snapshot().running:
                     if self.state.snapshot().hardware_revision != session_hardware_revision:
                         LOG.info("Hardware routing changed; rebuilding NI AI/AO tasks")
                         return
-                    block_started = time.perf_counter_ns()
                     try:
                         batch = input_queue.get(timeout=0.1)
                     except queue.Empty:
                         if reader_errors:
                             raise RuntimeError(f"AI reader failure: {reader_errors[0]}") from reader_errors[0]
                         continue
+                    block_started = time.perf_counter_ns()
                     _, safe, esn_ms, _ = self.core.process(
                         batch.values,
                         sample_index=batch.sample_index,
-                        ao_target_sample_index=batch.sample_index + self.config.ao_lead_samples,
+                        ao_target_sample_index=batch.sample_index,
                     )
                     if self.state.snapshot().mode != "closed-loop":
                         safe = np.zeros_like(safe)
-                    target = batch.sample_index // self.config.chunk_size + self.config.ao_lead_chunks
-                    command_generation = self.core.last_processed_generation
-                    if not scheduler.submit(target, safe, command_generation, self.core.last_pulse_events,
-                                            self.core.last_admitted_pulse_plans):
-                        self.core.record_ao_outcome(command_generation, False, "late or stale command rejected")
+                    for plan in self.core.last_admitted_pulse_plans:
+                        scheduler.submit(plan)
                     self.last_command = safe
                     block_ms = (time.perf_counter_ns() - block_started) / 1e6
                     self.telemetry.update_block(
@@ -4560,8 +4680,6 @@ class RealDaq(BaseDaq):
                         block_ms=block_ms, deadline_ms=1_000 * self.config.chunk_size / self.config.sample_rate,
                         logger_backlog=self.core.recorder.backlog,
                     )
-                    if scheduler.error:
-                        raise RuntimeError(f"AO scheduler failure: {scheduler.error}") from scheduler.error
                     if self.core.recorder.error:
                         raise RuntimeError(self.core.recorder.error)
             finally:
@@ -4572,7 +4690,6 @@ class RealDaq(BaseDaq):
                 scheduler.stop()
                 self.scheduler = None
                 self.request_safe_zero()
-                LOG.info("AO scheduler statistics: %s", scheduler.stats.snapshot())
 
     def request_safe_zero(self) -> None:
         super().request_safe_zero()
@@ -5020,7 +5137,7 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         build_controller(args.controller, args.sample_rate, controller_settings[args.controller])
     return AppConfig(
         device=(selected_device.name if selected_device is not None else
-                (args.device or ("mock" if mock_replay else ""))),
+                ("mock" if mock_replay else (args.device or ""))),
         ai_channels=tuple(args.ai),
         ao_channel=args.ao,
         hardware_inventory=discovered_devices,
@@ -5083,6 +5200,26 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
 
 async def main() -> int:
     args = build_parser().parse_args()
+    log_dir = args.record_dir.resolve()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    log_path = log_dir / f"{stamp}_{os.getpid()}_run.log"
+    handler = logging.FileHandler(log_path, mode="x", encoding="utf-8")
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root_logger = logging.getLogger()
+    root_logger.addHandler(handler)
+    try:
+        LOG.info("Run diagnostics: %s", log_path)
+        return await run_application(args, log_path)
+    except Exception:
+        LOG.exception("Echo Chamber failed")
+        return 1
+    finally:
+        root_logger.removeHandler(handler)
+        handler.close()
+
+
+async def run_application(args: argparse.Namespace, log_path: Path) -> int:
     config = config_from_args(args)
     config.validate()
     LOG.info("Configuration: %s", json.dumps(serializable_config(config), default=str))
@@ -5161,6 +5298,7 @@ async def main() -> int:
     }), allow_nan=False))
     metadata = {
         "application": "echoChamber.py",
+        "run_log": log_path.name,
         "configuration": serializable_config(config),
         "esn_artifact": str(config.model_artifact),
         "esn_ready": esn.ready,
@@ -5168,7 +5306,7 @@ async def main() -> int:
         "controller_config": str(config.controller_config) if config.controller_config else None,
         "esn_error": esn.error,
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
-        "ao_scheduler": "dynamic non-regenerating writer; no fixed refill count or mandatory batch size",
+        "ao_scheduler": "simulated-clocked" if replay_mode else "finite-on-demand",
         "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }
     recorder = H5Recorder(config, metadata)
@@ -5260,7 +5398,7 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(threadName)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     try:
         raise SystemExit(asyncio.run(main()))
     except KeyboardInterrupt:

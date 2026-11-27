@@ -444,12 +444,12 @@
             <div class="settings-card">
                 <h3>Stimulus isolator trigger</h3>
                 <div class="numeric-fields">
-                    <div class="numeric-field"><label for="trigger-amplitude">Active level (V)</label><input id="trigger-amplitude" type="number" min="0" step="0.05" value="0"></div>
-                    <div class="numeric-field"><label for="trigger-duration">Duration (ms)</label><input id="trigger-duration" type="number" min="0.05" step="0.05" value="5"></div>
-                    <div class="numeric-field"><label for="trigger-refractory">Minimum interval (s)</label><input id="trigger-refractory" type="number" min="0" step="0.05" value="0.5"></div>
-                    <div class="numeric-field"><label for="trigger-polarity">Polarity</label><select id="trigger-polarity"><option value="active_high">Active high</option><option value="active_low">Active low</option></select></div>
+                    <div class="numeric-field"><label for="trigger-amplitude">Active level (V)</label><input id="trigger-amplitude" type="number" min="0" step="any" required disabled></div>
+                    <div class="numeric-field"><label for="trigger-duration">Duration (ms)</label><input id="trigger-duration" type="number" min="0" step="any" required disabled></div>
+                    <div class="numeric-field"><label for="trigger-refractory">Minimum onset-to-onset interval (s)</label><input id="trigger-refractory" type="number" min="0" step="any" required disabled></div>
+                    <div class="numeric-field"><label for="trigger-polarity">Polarity</label><select id="trigger-polarity" required disabled><option value="" selected disabled>Waiting for settings</option><option value="active_high">Active high</option><option value="active_low">Active low</option></select></div>
                 </div>
-                <button id="apply-output-settings" onclick="applyOutputSettings()">Apply trigger settings</button>
+                <button id="apply-output-settings" onclick="applyOutputSettings()" disabled>Apply trigger settings</button>
                 <div class="filename-hint">Verify these command-level settings against the stimulus isolator manual and on an oscilloscope.</div>
             </div>
             <div id="advanced-hardware-summary" class="settings-card">
@@ -464,8 +464,8 @@
                 <button id="apply-hardware" onclick="applyHardwareSettings()">Apply hardware mapping</button>
                 <label>Amplifier output gain (mV/mV)</label>
                 <div class="numeric-fields">
-                    <div class="numeric-field"><label for="hardware-gain0">Input 1 gain</label><input id="hardware-gain0" type="number" min="0.000001" step="any" value="10"></div>
-                    <div class="numeric-field"><label for="hardware-gain1">Input 2 gain</label><input id="hardware-gain1" type="number" min="0.000001" step="any" value="10"></div>
+                    <div class="numeric-field"><label for="hardware-gain0">Input 1 gain</label><input id="hardware-gain0" type="number" min="0.000001" step="any" required disabled></div>
+                    <div class="numeric-field"><label for="hardware-gain1">Input 2 gain</label><input id="hardware-gain1" type="number" min="0.000001" step="any" required disabled></div>
                 </div>
                 <button id="apply-gains" onclick="applyAmplifierGains()">Apply amplifier gains</button>
                 <div class="filename-hint">Hardware settings can change whenever recording is off. Applying a change disarms output and returns to open-loop.</div>
@@ -577,14 +577,8 @@
         let renderedControllerId = null;
         let editableFieldsInitialized = false;
         let controllerDiagnostics = {};
-        let stimGain = 0.0;
-        let maxPulseAmplitudeV = 1.0;
-        let triggerDurationMs = 5.0;
-        let triggerPolarity = 'active_high';
-        let triggerRefractoryS = 0.5;
-        let pulseThresholdStd = 3.0;
-        let pulseWindowSec = 10.0;
-        let pulsePolarity = 'absolute';
+        let stimGain, maxPulseAmplitudeV, triggerDurationMs, triggerPolarity, triggerRefractoryS;
+        let pulseThresholdStd, pulseWindowSec, pulsePolarity;
         let channelNames = ['AI0', 'AI1'];
         let analysisChannelIndex = 0;
         let hardwareState = null;
@@ -622,6 +616,11 @@
             };
 
             ws.onclose = () => {
+                editableFieldsInitialized = false;
+                stimGain = maxPulseAmplitudeV = triggerDurationMs = triggerPolarity = triggerRefractoryS = undefined;
+                pulseThresholdStd = pulseWindowSec = pulsePolarity = undefined;
+                hardwareState = null;
+                updateButtonsVisually();
                 let badge = document.getElementById("status");
                 if (shutdownRequested) {
                     badge.textContent = "STOPPED";
@@ -715,7 +714,8 @@
                             value: spec.controller_id, label: spec.display_name
                         })), controllerId);
                     }
-                    if (!editableFieldsInitialized) {
+                    if (!editableFieldsInitialized && triggerPolarity &&
+                        [stimGain, maxPulseAmplitudeV, triggerDurationMs, triggerRefractoryS].every(Number.isFinite)) {
                         initializeEditableFields();
                         editableFieldsInitialized = true;
                     } else if (isCommandResult && msg.ok && msg.command === 'set_controller') {
@@ -1014,14 +1014,14 @@
             if (recordingFilename) recordingFilename.disabled = isRecording;
             ['hardware-device','hardware-ai0','hardware-ai1','hardware-ao0','apply-hardware',
              'hardware-gain0','hardware-gain1','apply-gains'].forEach(id => {
-                const el = document.getElementById(id); if (el) el.disabled = isRecording;
+                const el = document.getElementById(id); if (el) el.disabled = isRecording || !hardwareState;
             });
             const locked = isArmed;
             if (controllerSelect) controllerSelect.disabled = locked;
             document.querySelectorAll('#controller-parameter-fields input, #controller-parameter-fields select').forEach(el => el.disabled = locked);
             if (applySettings) applySettings.disabled = locked;
             ['trigger-amplitude','trigger-duration','trigger-polarity','trigger-refractory','apply-output-settings'].forEach(id => {
-                const el = document.getElementById(id); if (el) el.disabled = locked;
+                const el = document.getElementById(id); if (el) el.disabled = locked || !editableFieldsInitialized;
             });
 
             if (isRecording) {
@@ -1093,6 +1093,10 @@
         }
 
         function applyOutputSettings() {
+            if (!editableFieldsInitialized || isArmed) return;
+            for (const id of ['trigger-amplitude', 'trigger-duration', 'trigger-polarity', 'trigger-refractory']) {
+                if (!document.getElementById(id).reportValidity()) return;
+            }
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                     command: 'set_output_settings',
@@ -1116,6 +1120,8 @@
         }
 
         function applyAmplifierGains() {
+            if (!hardwareState || isRecording) return;
+            if (!['hardware-gain0', 'hardware-gain1'].every(id => document.getElementById(id).reportValidity())) return;
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                     command: 'set_amplifier_gain',

@@ -28,7 +28,7 @@ def load_defaults(path: Path = DEFAULTS_PATH) -> ApplicationDefaults:
         raise ValueError("unsupported application defaults format")
     required = {
         "paths": ("model_artifact", "mock_replay", "hardware_profile", "record_dir"),
-        "acquisition": ("ai_channels", "ao_channel", "amplifier_gain", "sample_rate_hz",
+        "acquisition": ("device", "ai_channels", "ao_channel", "amplifier_gain", "sample_rate_hz",
                         "processing_block_ms", "ao_target_lead_ms", "terminal_configuration"),
         "esn": ("passthrough_dc_block_hz", "pulse_threshold_std", "pulse_window_sec",
                 "pulse_polarity", "backend"),
@@ -51,6 +51,9 @@ def load_defaults(path: Path = DEFAULTS_PATH) -> ApplicationDefaults:
             raise ValueError(f"application defaults {section!r} is missing {missing}")
     if len(document["acquisition"]["ai_channels"]) != 2:
         raise ValueError("default acquisition requires exactly two AI channels")
+    device = document["acquisition"]["device"]
+    if device is not None and (not isinstance(device, str) or not device.strip()):
+        raise ValueError("default acquisition device must be null or a non-empty NI device name")
     return ApplicationDefaults(document)
 
 

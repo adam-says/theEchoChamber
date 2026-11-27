@@ -47,7 +47,11 @@ class OfflineUiContractTests(unittest.TestCase):
         self.assertIn("command: 'set_controller_settings'", html)
         self.assertIn("command: 'set_amplifier_gain'", html)
         self.assertIn("command: 'set_channel_labels'", html)
-        self.assertIn("if (!editableFieldsInitialized)", html)
+        self.assertIn("if (!editableFieldsInitialized && triggerPolarity", html)
+        for field in ("trigger-amplitude", "trigger-duration", "trigger-refractory",
+                      "hardware-gain0", "hardware-gain1"):
+            self.assertRegex(html, rf'<input id="{field}"[^>]* disabled>')
+            self.assertNotRegex(html, rf'<input id="{field}"[^>]*\bvalue=')
         self.assertNotIn("document.activeElement", html)
 
 

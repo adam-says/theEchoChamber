@@ -9,6 +9,8 @@ def test_defaults_file_is_the_shared_cli_and_app_config_source() -> None:
     args = app.build_parser().parse_args([])
     config = app.AppConfig()
 
+    assert args.device == defaults.value("acquisition", "device")
+    assert config.device == (args.device or "")
     assert args.sample_rate == defaults.value("acquisition", "sample_rate_hz")
     assert args.processing_block_ms == defaults.value("acquisition", "processing_block_ms")
     assert args.ao_target_lead_ms == defaults.value("acquisition", "ao_target_lead_ms")

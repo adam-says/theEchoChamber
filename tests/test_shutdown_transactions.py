@@ -4,6 +4,7 @@ import asyncio
 import json
 import threading
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -69,7 +70,8 @@ class ShutdownTransactionTests(unittest.IsolatedAsyncioTestCase):
 
         class Parser:
             def parse_args(self):
-                return SimpleNamespace(run_seconds=0.01, mock_overload_ms=0.0)
+                return SimpleNamespace(run_seconds=0.01, mock_overload_ms=0.0,
+                                       record_dir=Path(log_dir.name))
 
         class Esn:
             ready = False
@@ -148,6 +150,8 @@ class ShutdownTransactionTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.001)
             return asyncio.create_task(beat())
 
+        log_dir = TemporaryDirectory()
+        self.addCleanup(log_dir.cleanup)
         args = Parser()
         with (
             patch.object(app, "build_parser", return_value=args),

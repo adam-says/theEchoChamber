@@ -20,8 +20,8 @@ def build_parser(*, defaults: ApplicationDefaults,
                         help="replay another Echo Chamber .h5 recording; implies --mock")
     parser.add_argument("--mock-overload-ms", type=float, default=runtime["mock_overload_ms"],
                         help="inject processing delay for overload tests")
-    parser.add_argument("--device",
-                        help="NI device name; the only connected device is selected automatically")
+    parser.add_argument("--device", default=acquisition["device"],
+                        help="override the configured NI device; without a preference, select a sole connected device automatically")
     parser.add_argument("--ai", nargs=2, default=tuple(acquisition["ai_channels"]),
                         metavar=("INPUT_1", "INPUT_2"))
     parser.add_argument("--ao", default=acquisition["ao_channel"])
