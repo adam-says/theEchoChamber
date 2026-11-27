@@ -53,7 +53,8 @@ def test_finite_ao_is_idle_until_armed_and_ends_at_zero(monkeypatch):
     monkeypatch.setattr(app, "RegenerationMode", SimpleNamespace(DONT_ALLOW_REGENERATION=0))
     monkeypatch.setattr(app, "AnalogSingleChannelWriter",
                         lambda *a, **k: SimpleNamespace(write_many_sample=write_waveform))
-    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(app, "time", SimpleNamespace(
+        monotonic=lambda: now[0], perf_counter_ns=lambda: int(now[0] * 1e9)))
     ao = app.FinitePulseAo(app.AppConfig(), state, publish)
     plan = app.SafetyAdmittedPulsePlan("p", 1, 0, 0, 0, np.ones(2))
     ao.start()

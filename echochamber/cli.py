@@ -37,7 +37,7 @@ def build_parser(*, defaults: ApplicationDefaults,
     parser.add_argument("--sample-rate", type=int, default=acquisition["sample_rate_hz"])
     parser.add_argument("--processing-block-ms", type=float, default=acquisition["processing_block_ms"],
                         help="DAQ/controller processing interval in milliseconds")
-    parser.add_argument("--ao-target-lead-ms", type=float, default=acquisition["ao_target_lead_ms"],
+    parser.add_argument("--ao-target-lead-ms", type=float, default=defaults.value("clocked_mock", "ao_target_lead_ms"),
                         help="clocked mock output lead; not used by finite NI output")
     parser.add_argument("--passthrough-dc-block-hz", type=float, default=esn["passthrough_dc_block_hz"])
     parser.add_argument("--pulse-threshold-std", type=float, default=esn["pulse_threshold_std"])

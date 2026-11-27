@@ -13,7 +13,7 @@ def test_defaults_file_is_the_shared_cli_and_app_config_source() -> None:
     assert config.device == (args.device or "")
     assert args.sample_rate == defaults.value("acquisition", "sample_rate_hz")
     assert args.processing_block_ms == defaults.value("acquisition", "processing_block_ms")
-    assert args.ao_target_lead_ms == defaults.value("acquisition", "ao_target_lead_ms")
+    assert args.ao_target_lead_ms == defaults.value("clocked_mock", "ao_target_lead_ms")
     assert args.ai == tuple(defaults.value("acquisition", "ai_channels"))
     assert args.ao == defaults.value("acquisition", "ao_channel")
     assert args.trigger_duration_ms == defaults.value("trigger", "duration_ms")
@@ -21,7 +21,7 @@ def test_defaults_file_is_the_shared_cli_and_app_config_source() -> None:
 
     assert config.sample_rate == defaults.value("acquisition", "sample_rate_hz")
     assert config.processing_block_ms == defaults.value("acquisition", "processing_block_ms")
-    assert config.ao_target_lead_ms == defaults.value("acquisition", "ao_target_lead_ms")
+    assert config.ao_target_lead_ms == defaults.value("clocked_mock", "ao_target_lead_ms")
     assert config.trigger_duration_ms == defaults.value("trigger", "duration_ms")
     assert config.record_dir == defaults.path("record_dir")
 

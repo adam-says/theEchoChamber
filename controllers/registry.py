@@ -125,6 +125,13 @@ def controller_settings_for(controller_id: str,
             settings[key] = int(value)
         elif kind == "number":
             settings[key] = float(value)
+        elif kind == "choice":
+            # HTML selects return strings; keep the type declared by the catalog.
+            matches = [choice for choice in parameter["choices"]
+                       if str(choice) == str(value)]
+            if len(matches) != 1:
+                raise ValueError(f"{key} must be one of {parameter['choices']}")
+            settings[key] = matches[0]
     return settings
 
 

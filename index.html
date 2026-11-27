@@ -379,6 +379,7 @@
         <button id="btn-stop-app" class="stop-button" onclick="stopApplication()">Stop Application</button>
     </div>
 
+    <div id="command-error" role="alert" hidden></div>
     <div id="tab-main" class="dashboard tab-page active">
         <div class="controls">
             <div id="fault-panel" class="fault-panel"></div>
@@ -650,13 +651,20 @@
                         latestConfigGeneration = Math.max(latestConfigGeneration ?? 0, msg.config_generation);
                     }
                     if (isCommandResult) {
+                        showApplyResult(msg);
                         if (!msg.ok) {
                             console.error("Command rejected:", msg.error);
                             if (msg.command === "start_recording") {
                                 isRecording = false;
                                 updateButtonsVisually();
                             }
-                            window.alert(msg.error);
+                            const error = document.getElementById('command-error');
+                            error.textContent = msg.error || 'Command rejected';
+                            error.hidden = false;
+                            error.dataset.command = msg.command;
+                        } else {
+                            const error = document.getElementById('command-error');
+                            if (error.dataset.command === msg.command) error.hidden = true;
                         }
                     }
 
@@ -1071,7 +1079,10 @@
                 const value = parameter.kind === 'number_pair'
                     ? fields.sort((a, b) => Number(a.dataset.pairIndex) - Number(b.dataset.pairIndex)).map(field => Number(field.value))
                     : parameter.kind === 'number' || parameter.kind === 'channel'
-                        ? Number(fields[0].value) : fields[0].value;
+                        ? Number(fields[0].value)
+                        : parameter.kind === 'choice'
+                            ? parameter.choices.find(choice => String(choice) === fields[0].value)
+                            : fields[0].value;
                 if (parameter.key === 'analysis_channel') {
                     ws.send(JSON.stringify({ command: 'set_analysis_channel', index: value }));
                     if ((parameter.target || 'constructor') === 'constructor') settings[parameter.key] = value;
@@ -1101,6 +1112,24 @@
                 }
                 ws.send(JSON.stringify(payload));
             }
+        }
+
+        const applyFeedback = new Map();
+        function showApplyResult(msg) {
+            const id = {
+                set_output_settings: 'apply-output-settings',
+                set_hardware: 'apply-hardware',
+                set_amplifier_gain: 'apply-gains'
+            }[msg.command];
+            if (!id) return;
+            const button = document.getElementById(id);
+            button.dataset.originalLabel ??= button.textContent;
+            clearTimeout(applyFeedback.get(id));
+            button.textContent = msg.ok ? '✓ Applied' : 'Not applied';
+            applyFeedback.set(id, setTimeout(() => {
+                button.textContent = button.dataset.originalLabel;
+                applyFeedback.delete(id);
+            }, 2500));
         }
 
         function applyOutputSettings() {

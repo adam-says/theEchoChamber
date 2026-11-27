@@ -29,7 +29,8 @@ def load_defaults(path: Path = DEFAULTS_PATH) -> ApplicationDefaults:
     required = {
         "paths": ("model_artifact", "mock_replay", "hardware_profile", "record_dir"),
         "acquisition": ("device", "ai_channels", "ao_channel", "amplifier_gain", "sample_rate_hz",
-                        "processing_block_ms", "ao_target_lead_ms", "terminal_configuration"),
+                        "processing_block_ms", "terminal_configuration"),
+        "clocked_mock": ("ao_target_lead_ms",),
         "esn": ("passthrough_dc_block_hz", "pulse_threshold_std", "pulse_window_sec",
                 "pulse_polarity", "backend"),
         "trigger": ("duration_ms", "polarity", "refractory_s"),

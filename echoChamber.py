@@ -196,7 +196,7 @@ class AppConfig:
     processing_block_ms: float = _ACQUISITION_DEFAULTS["processing_block_ms"]
     ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
     ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
-    ao_target_lead_ms: float = _ACQUISITION_DEFAULTS["ao_target_lead_ms"]
+    ao_target_lead_ms: float = APP_DEFAULTS.value("clocked_mock", "ao_target_lead_ms")
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
     pulse_threshold_std: float = DEFAULT_PULSE_THRESHOLD_STD
@@ -2396,6 +2396,7 @@ class ProcessingCore:
         input_labels: Optional[tuple[str, str]] = None,
         input_analysis_channel_index: Optional[int] = None,
         finite_ao: bool = False,
+        submit_pulse: Any = None,
     ) -> tuple[np.ndarray, np.ndarray, float, Optional[str]]:
         snapshot = self.state.snapshot()
         self.last_processed_generation = snapshot.generation
@@ -2818,6 +2819,10 @@ class ProcessingCore:
                                               applied_rate_hz=None, armed=True)
         if snapshot.acquiring:
             self._last_source_end = source_sample_index + self.config.chunk_size
+
+        if submit_pulse is not None:
+            for plan in self._last_admitted_pulse_plans:
+                submit_pulse(plan)
 
         if snapshot.recording and snapshot.acquiring:
             self.recorder.submit(RecordBlock(
@@ -4436,6 +4441,7 @@ class InputBatch:
     sample_index: int
     values: np.ndarray
     read_ms: float
+    received_ns: int
 
 
 class FinitePulseAo:
@@ -4485,23 +4491,27 @@ class FinitePulseAo:
             plan.source_onset_sample_index, plan.target_onset_sample_index,
             plan.latest_sample_index, controller))
 
-    def submit(self, plan):
+    def submit(self, plan, *, received_ns=None, processing_started_ns=None):
+        submitted_ns = time.perf_counter_ns()
         snapshot = self.state.snapshot()
         if not self._allowed(snapshot, plan.generation) or not self._slot.acquire(blocking=False):
             self._outcome(plan, snapshot.controller, "cancelled", "finite AO busy or not armed")
             return
-        self._pending.put_nowait((plan, snapshot.controller))
+        self._pending.put_nowait((plan, snapshot.controller, received_ns,
+                                  processing_started_ns, submitted_ns))
 
     def _run(self):
         while not self._stop.is_set() or not self._pending.empty():
             try:
-                plan, controller = self._pending.get(timeout=0.005)
+                plan, controller, received_ns, processing_started_ns, submitted_ns = self._pending.get(timeout=0.005)
             except queue.Empty:
                 snapshot = self.state.snapshot()
                 if snapshot.transition_pending and snapshot.fault is None:
                     self.state.acknowledge_drain(snapshot.generation)
                 continue
             launched = False
+            picked_ns = time.perf_counter_ns()
+            upload_ns = uploaded_ns = start_ns = started_ns = None
             status, reason = "cancelled", "finite AO disarmed before start"
             try:
                 if self._allowed(self.state.snapshot(), plan.generation):
@@ -4513,8 +4523,10 @@ class FinitePulseAo:
                             samps_per_chan=waveform.size)
                         task.out_stream.regen_mode = RegenerationMode.DONT_ALLOW_REGENERATION
                         writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
+                        upload_ns = time.perf_counter_ns()
                         if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
                             raise RuntimeError("NI accepted only part of the finite pulse")
+                        uploaded_ns = time.perf_counter_ns()
                         with self.state._lock:
                             snapshot = self.state.snapshot()
                             if not self._allowed(snapshot, plan.generation):
@@ -4525,7 +4537,9 @@ class FinitePulseAo:
                                 continue
                             self._outcome(plan, controller, "reserved", "finite AO start pending")
                             launched = True  # Start failure may leave output status unknown.
+                            start_ns = time.perf_counter_ns()
                             task.start()
+                            started_ns = time.perf_counter_ns()
                             # Host-side onset proxy; only loopback can measure the edge.
                             self._last_start = time.monotonic()
                         if launched:
@@ -4555,6 +4569,16 @@ class FinitePulseAo:
                 finally:
                     self._outcome(plan, controller, status, reason)
                     self._slot.release()
+                    if received_ns is not None:
+                        LOG.info(
+                            "AO timing pulse=%s source_sample=%d status=%s "
+                            "ai_received_ns=%s processing_started_ns=%s submitted_ns=%s "
+                            "worker_picked_ns=%s upload_begin_ns=%s upload_end_ns=%s "
+                            "ni_start_begin_ns=%s ni_start_end_ns=%s",
+                            plan.pulse_id, plan.source_onset_sample_index, status,
+                            received_ns, processing_started_ns, submitted_ns,
+                            picked_ns, upload_ns, uploaded_ns, start_ns, started_ns,
+                        )
 
 
 class RealDaq(BaseDaq):
@@ -4650,7 +4674,9 @@ class RealDaq(BaseDaq):
                             number_of_samples_per_channel=self.config.chunk_size,
                             timeout=max(1.0, 4 * self.config.chunk_size / self.config.sample_rate),
                         )
-                        batch = InputBatch(sample_index, buffer.copy(), (time.perf_counter_ns() - started) / 1e6)
+                        received_ns = time.perf_counter_ns()
+                        batch = InputBatch(sample_index, buffer.copy(),
+                                           (received_ns - started) / 1e6, received_ns)
                         sample_index += self.config.chunk_size
                         input_queue.put(batch, timeout=0.1)
                 except Exception as exc:
@@ -4685,11 +4711,11 @@ class RealDaq(BaseDaq):
                         sample_index=batch.sample_index,
                         ao_target_sample_index=batch.sample_index,
                         finite_ao=True,
+                        submit_pulse=lambda plan: scheduler.submit(
+                            plan, received_ns=batch.received_ns, processing_started_ns=block_started),
                     )
                     if self.state.snapshot().mode != "closed-loop":
                         safe = np.zeros_like(safe)
-                    for plan in self.core.last_admitted_pulse_plans:
-                        scheduler.submit(plan)
                     self.last_command = safe
                     block_ms = (time.perf_counter_ns() - block_started) / 1e6
                     self.telemetry.update_block(
