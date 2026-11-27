@@ -39,6 +39,8 @@ def build_parser(*, defaults: ApplicationDefaults,
                         help="DAQ/controller processing interval in milliseconds")
     parser.add_argument("--ao-target-lead-ms", type=float, default=defaults.value("clocked_mock", "ao_target_lead_ms"),
                         help="clocked mock output lead; not used by finite NI output")
+    parser.add_argument("--reuse-finite-ao", action="store_true", default=acquisition["reuse_finite_ao"],
+                        help="experimental NI bench mode: reuse the loaded finite task for identical pulses")
     parser.add_argument("--passthrough-dc-block-hz", type=float, default=esn["passthrough_dc_block_hz"])
     parser.add_argument("--pulse-threshold-std", type=float, default=esn["pulse_threshold_std"])
     parser.add_argument("--pulse-window-sec", type=float, default=esn["pulse_window_sec"])

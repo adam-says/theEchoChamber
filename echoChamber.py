@@ -196,6 +196,7 @@ class AppConfig:
     processing_block_ms: float = _ACQUISITION_DEFAULTS["processing_block_ms"]
     ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
     ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
+    reuse_finite_ao: bool = _ACQUISITION_DEFAULTS["reuse_finite_ao"]
     ao_target_lead_ms: float = APP_DEFAULTS.value("clocked_mock", "ao_target_lead_ms")
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
@@ -4454,6 +4455,10 @@ class FinitePulseAo:
         self._stop = threading.Event()
         self._safe = threading.Event()
         self._last_start = None
+        self._cached_task = contextlib.ExitStack()
+        self._cached_generation = None
+        self._cached_waveform = None
+        self._cached_handle = None
         self._thread = threading.Thread(target=self._run, name="finite-ao", daemon=True)
 
     def _channel(self, task):
@@ -4465,6 +4470,45 @@ class FinitePulseAo:
         with nidaqmx.Task("echo-chamber-ao-idle") as task:
             self._channel(task)
             task.write(0.0, auto_start=True)
+
+    def _clear_cached_task(self):
+        self._cached_generation = self._cached_waveform = self._cached_handle = None
+        self._cached_task.close()
+
+    def _load_waveform(self, task, samples):
+        self._channel(task)
+        waveform = np.append(samples, 0.0)
+        task.timing.cfg_samp_clk_timing(
+            self.config.sample_rate, sample_mode=AcquisitionType.FINITE,
+            samps_per_chan=waveform.size)
+        task.out_stream.regen_mode = (
+            RegenerationMode.ALLOW_REGENERATION if self.config.reuse_finite_ao
+            else RegenerationMode.DONT_ALLOW_REGENERATION)
+        writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
+        begin = time.perf_counter_ns()
+        if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
+            raise RuntimeError("NI accepted only part of the finite pulse")
+        return begin, time.perf_counter_ns()
+
+    @contextlib.contextmanager
+    def _prepared_task(self, plan):
+        if not self.config.reuse_finite_ao:
+            with nidaqmx.Task("echo-chamber-ao-pulse") as task:
+                yield task, self._load_waveform(task, plan.waveform_v), False
+            return
+        if (self._cached_handle is not None and self._cached_generation == plan.generation
+                and np.array_equal(self._cached_waveform, plan.waveform_v)):
+            yield self._cached_handle, (None, None), True
+            return
+        self._clear_cached_task()
+        with contextlib.ExitStack() as stack:
+            task = stack.enter_context(nidaqmx.Task("echo-chamber-ao-pulse"))
+            timing = self._load_waveform(task, plan.waveform_v)
+            self._cached_task = stack.pop_all()
+            self._cached_handle = task
+            self._cached_generation = plan.generation
+            self._cached_waveform = plan.waveform_v.copy()
+        yield task, timing, False
 
     def start(self):
         self._zero()
@@ -4506,27 +4550,23 @@ class FinitePulseAo:
                 plan, controller, received_ns, processing_started_ns, submitted_ns = self._pending.get(timeout=0.005)
             except queue.Empty:
                 snapshot = self.state.snapshot()
+                if self._cached_handle is not None and not self._allowed(snapshot, self._cached_generation):
+                    try:
+                        self._clear_cached_task()
+                    except Exception:
+                        LOG.exception("Could not close preloaded AO task")
+                        self.state.fault("Could not close preloaded AO task")
                 if snapshot.transition_pending and snapshot.fault is None:
                     self.state.acknowledge_drain(snapshot.generation)
                 continue
             launched = False
             picked_ns = time.perf_counter_ns()
             upload_ns = uploaded_ns = start_ns = started_ns = None
+            reused = False
             status, reason = "cancelled", "finite AO disarmed before start"
             try:
                 if self._allowed(self.state.snapshot(), plan.generation):
-                    with nidaqmx.Task("echo-chamber-ao-pulse") as task:
-                        self._channel(task)
-                        waveform = np.append(plan.waveform_v, 0.0)
-                        task.timing.cfg_samp_clk_timing(
-                            self.config.sample_rate, sample_mode=AcquisitionType.FINITE,
-                            samps_per_chan=waveform.size)
-                        task.out_stream.regen_mode = RegenerationMode.DONT_ALLOW_REGENERATION
-                        writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
-                        upload_ns = time.perf_counter_ns()
-                        if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
-                            raise RuntimeError("NI accepted only part of the finite pulse")
-                        uploaded_ns = time.perf_counter_ns()
+                    with self._prepared_task(plan) as (task, (upload_ns, uploaded_ns), reused):
                         with self.state._lock:
                             snapshot = self.state.snapshot()
                             if not self._allowed(snapshot, plan.generation):
@@ -4543,7 +4583,7 @@ class FinitePulseAo:
                             # Host-side onset proxy; only loopback can measure the edge.
                             self._last_start = time.monotonic()
                         if launched:
-                            deadline = time.monotonic() + waveform.size / self.config.sample_rate + 0.5
+                            deadline = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate + 0.5
                             while not task.is_task_done():
                                 if not self._allowed(self.state.snapshot(), plan.generation):
                                     task.stop()
@@ -4553,6 +4593,8 @@ class FinitePulseAo:
                                     raise TimeoutError("finite AO pulse did not complete")
                                 time.sleep(0.001)
                             else:
+                                if self.config.reuse_finite_ao:
+                                    task.stop()
                                 status, reason = "committed", "NI finite task completed; physical onset unmeasured"
             except Exception as exc:
                 status = "write_unknown" if launched else "cancelled"
@@ -4561,8 +4603,12 @@ class FinitePulseAo:
                 LOG.exception("Finite AO pulse failed")
             finally:
                 try:
-                    if launched and status != "committed":
-                        self._zero()
+                    if status != "committed":
+                        try:
+                            self._clear_cached_task()
+                        finally:
+                            if launched:
+                                self._zero()
                 except Exception as exc:
                     self.state.fault(f"Could not return finite AO to zero: {exc}")
                     LOG.exception("Could not return finite AO to zero")
@@ -4574,11 +4620,16 @@ class FinitePulseAo:
                             "AO timing pulse=%s source_sample=%d status=%s "
                             "ai_received_ns=%s processing_started_ns=%s submitted_ns=%s "
                             "worker_picked_ns=%s upload_begin_ns=%s upload_end_ns=%s "
-                            "ni_start_begin_ns=%s ni_start_end_ns=%s",
+                            "ni_start_begin_ns=%s ni_start_end_ns=%s reused=%s",
                             plan.pulse_id, plan.source_onset_sample_index, status,
                             received_ns, processing_started_ns, submitted_ns,
-                            picked_ns, upload_ns, uploaded_ns, start_ns, started_ns,
+                            picked_ns, upload_ns, uploaded_ns, start_ns, started_ns, reused,
                         )
+        try:
+            self._clear_cached_task()
+        except Exception:
+            self.state.fault("Could not close preloaded AO task at shutdown")
+            LOG.exception("Could not close preloaded AO task at shutdown")
 
 
 class RealDaq(BaseDaq):
@@ -5192,6 +5243,7 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         sample_rate=args.sample_rate,
         processing_block_ms=args.processing_block_ms,
         ao_target_lead_ms=args.ao_target_lead_ms,
+        reuse_finite_ao=args.reuse_finite_ao,
         passthrough_dc_block_hz=args.passthrough_dc_block_hz,
         pulse_threshold_std=args.pulse_threshold_std,
         pulse_window_sec=args.pulse_window_sec,
@@ -5351,6 +5403,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "esn_error": esn.error,
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
         "ao_scheduler": "simulated-clocked" if replay_mode else "finite-on-demand",
+        "ao_reuse_finite_task": config.reuse_finite_ao and not replay_mode,
         "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }
     recorder = H5Recorder(config, metadata)
