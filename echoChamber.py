@@ -197,6 +197,7 @@ class AppConfig:
     ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
     ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
     measure_ai_backlog: bool = False
+    bench_ao_edge: tuple[str, str] | None = None
     ao_target_lead_ms: float = APP_DEFAULTS.value("clocked_mock", "ao_target_lead_ms")
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
@@ -4483,6 +4484,9 @@ class FinitePulseAo:
         self._cached_key = None
         self._cached_waveform = None
         self._cached_handle = None
+        self._edge_task = None
+        self._edge_armed = False
+        self._edge_generated = 0
         self._thread = threading.Thread(target=self._run, name="finite-ao", daemon=True)
 
     def _channel(self, task):
@@ -4496,6 +4500,8 @@ class FinitePulseAo:
             task.write(0.0, auto_start=True)
 
     def _clear_cached_task(self):
+        self._edge_armed = False
+        self._edge_task = None
         self._cached_key = self._cached_waveform = self._cached_handle = None
         self.state.mark_waveform_loaded(None)
         self._cached_task.close()
@@ -4507,6 +4513,11 @@ class FinitePulseAo:
             self.config.sample_rate, sample_mode=AcquisitionType.FINITE,
             samps_per_chan=waveform.size)
         task.out_stream.regen_mode = RegenerationMode.ALLOW_REGENERATION
+        if self.config.bench_ao_edge:
+            _, terminal = self.config.bench_ao_edge
+            trigger = task.triggers.start_trigger
+            trigger.cfg_dig_edge_start_trig(f"/{self.config.device}/{terminal}")
+            trigger.retriggerable = True
         writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
         begin = time.perf_counter_ns()
         if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
@@ -4528,12 +4539,19 @@ class FinitePulseAo:
         size = max(1, round(duration_ms * self.config.sample_rate / 1000))
         samples = np.full(size, amplitude if polarity == "active_high" else -amplitude)
         with contextlib.ExitStack() as stack:
+            edge_task = None
+            if self.config.bench_ao_edge:
+                line, _ = self.config.bench_ao_edge
+                edge_task = stack.enter_context(nidaqmx.Task("echo-chamber-ao-edge"))
+                edge_task.do_channels.add_do_chan(f"{self.config.device}/{line}")
+                edge_task.write(False, auto_start=True)
             task = stack.enter_context(nidaqmx.Task("echo-chamber-ao-pulse"))
             begin, end = self._load_waveform(task, samples)
             self._cached_task = stack.pop_all()
             self._cached_handle = task
             self._cached_key = key
             self._cached_waveform = samples
+            self._edge_task = edge_task
         self.state.mark_waveform_loaded(key)
         LOG.info("Finite AO waveform loaded: level=%g V duration=%g ms polarity=%s upload_ms=%.3f",
                  amplitude, duration_ms, polarity, (end - begin) / 1e6)
@@ -4584,6 +4602,9 @@ class FinitePulseAo:
                         if self._cached_key is not None:
                             self._clear_cached_task()
                     elif not snapshot.armed:
+                        if self._edge_armed:
+                            self._cached_handle.stop()
+                            self._edge_armed = False
                         self._prepare_waveform(snapshot)
                 except Exception as exc:
                     self.state.fault(f"Could not prepare finite AO waveform: {exc}")
@@ -4613,16 +4634,39 @@ class FinitePulseAo:
                                 or not np.array_equal(self._cached_waveform, plan.waveform_v)):
                             raise RuntimeError("pulse does not match the loaded Advanced Settings waveform")
                         reused = True
+                        if self._edge_task is not None and not self._edge_armed:
+                            task.start()  # Arm the finite engine, without sending an edge.
+                            self._edge_armed = True
+                            self._edge_generated = int(task.out_stream.total_samp_per_chan_generated)
                         self._outcome(plan, controller, "reserved", "finite AO start pending")
                         launched = True  # Start failure may leave output status unknown.
                         start_ns = time.perf_counter_ns()
-                        task.start()
+                        if self._edge_task is None:
+                            task.start()
+                        else:
+                            self._edge_task.write(True, timeout=0.1)
                         started_ns = time.perf_counter_ns()
                         # Host-side onset proxy; only loopback can measure the edge.
                         self._last_start = time.monotonic()
                     if launched:
                         deadline = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate + 0.5
-                        while not task.is_task_done():
+                        expected = self._edge_generated + plan.waveform_v.size + 1
+                        while True:
+                            if self._edge_task is None:
+                                done = task.is_task_done()
+                            else:
+                                generated = int(task.out_stream.total_samp_per_chan_generated)
+                                if generated > expected:
+                                    raise RuntimeError("More than one finite waveform generated for an edge")
+                                done = generated == expected
+                            if done:
+                                if self._edge_task is None:
+                                    task.stop()
+                                else:
+                                    self._edge_task.write(False, timeout=0.1)
+                                    self._edge_generated = expected
+                                status, reason = "committed", "NI finite task completed; physical onset unmeasured"
+                                break
                             if not self._allowed(self.state.snapshot(), plan.generation):
                                 task.stop()
                                 status, reason = "write_unknown", "finite pulse interrupted"
@@ -4630,9 +4674,6 @@ class FinitePulseAo:
                             if time.monotonic() >= deadline:
                                 raise TimeoutError("finite AO pulse did not complete")
                             time.sleep(0.001)
-                        else:
-                            task.stop()
-                            status, reason = "committed", "NI finite task completed; physical onset unmeasured"
             except Exception as exc:
                 status = "write_unknown" if launched else "cancelled"
                 reason = f"finite AO failed: {exc}"
@@ -4642,7 +4683,11 @@ class FinitePulseAo:
                 try:
                     if status == "write_unknown" or self.state.snapshot().fault is not None:
                         try:
-                            self._clear_cached_task()
+                            try:
+                                if self._edge_task is not None:
+                                    self._edge_task.write(False, timeout=0.1)
+                            finally:
+                                self._clear_cached_task()
                         finally:
                             if launched:
                                 self._zero()
@@ -5218,6 +5263,11 @@ def load_hardware_profile(path: Path) -> dict[str, Any]:
 
 def config_from_args(args: argparse.Namespace) -> AppConfig:
     mock_replay = args.mock_replay.resolve() if args.mock_replay else (DEFAULT_MOCK_REPLAY if args.mock else None)
+    if args.bench_ao_edge:
+        line, terminal = args.bench_ao_edge
+        if (mock_replay is not None or not re.fullmatch(r"port0/line(?:[0-9]|[12][0-9]|3[01])", line)
+                or not re.fullmatch(r"PFI(?:[0-9]|1[0-5])", terminal)):
+            raise ValueError("--bench-ao-edge requires real NI and a port0/lineN PFIN pair")
     selected_device = None
     discovered_devices = ()
     if mock_replay is None:
@@ -5301,6 +5351,7 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         sample_rate=args.sample_rate,
         processing_block_ms=args.processing_block_ms,
         measure_ai_backlog=args.measure_ai_backlog,
+        bench_ao_edge=tuple(args.bench_ao_edge) if args.bench_ao_edge else None,
         ao_target_lead_ms=args.ao_target_lead_ms,
         passthrough_dc_block_hz=args.passthrough_dc_block_hz,
         pulse_threshold_std=args.pulse_threshold_std,
@@ -5464,6 +5515,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
         "ao_scheduler": "simulated-clocked" if replay_mode else "finite-on-demand",
         "ao_reuse_finite_task": not replay_mode,
+        "ao_launch_method": "digital-edge" if config.bench_ao_edge else "software-start",
         "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }
     recorder = H5Recorder(config, metadata)
