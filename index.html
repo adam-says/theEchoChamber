@@ -21,6 +21,18 @@
 
         * {
             box-sizing: border-box;
+            scrollbar-color: var(--accent) var(--bg);
+        }
+
+        ::-webkit-scrollbar-track,
+        ::-webkit-scrollbar-corner {
+            background: var(--bg);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: var(--accent);
+            border: 2px solid var(--bg);
+            border-radius: 999px;
         }
 
         body {
@@ -398,6 +410,14 @@
                 </div>
                 <button id="apply-channel-names" onclick="applyChannelNames()">Apply channel names</button>
                 <div class="filename-hint">Names are used in plot titles and recording metadata.</div>
+                <div class="numeric-field">
+                    <label for="analysis-input">Analysis input</label>
+                    <select id="analysis-input" onchange="selectAnalysisInput(this.value)" disabled>
+                        <option value="0">Input 1</option>
+                        <option value="1">Input 2</option>
+                    </select>
+                </div>
+                <div class="filename-hint">Changing input resets calibration. Disarm output and stop recording first.</div>
             </div>
 
             <div class="controls-group">
@@ -582,6 +602,7 @@
         let pulseThresholdStd, pulseWindowSec, pulsePolarity;
         let channelNames = ['Input 1', 'Input 2'];
         let analysisChannelIndex = 0;
+        let analysisInputPending = false;
         let hardwareState = null;
         let inputMappingLocked = false;
         let isAcquiring = false;
@@ -620,6 +641,7 @@
             };
 
             ws.onclose = () => {
+                analysisInputPending = false;
                 editableFieldsInitialized = false;
                 stimGain = maxPulseAmplitudeV = triggerDurationMs = triggerPolarity = triggerRefractoryS = undefined;
                 pulseThresholdStd = pulseWindowSec = pulsePolarity = undefined;
@@ -719,7 +741,21 @@
                         uplotAi0.root.querySelector('.u-title').textContent = `${channelNames[0]} — ${aiUnit}`;
                         uplotAi1.root.querySelector('.u-title').textContent = `${channelNames[1]} — ${aiUnit}`;
                     }
-                    if (Number.isInteger(msg.analysis_channel)) analysisChannelIndex = msg.analysis_channel;
+                    // Leave the native menu alone while plot packets arrive.
+                    if (isCommandResult && ['get_configuration', 'set_analysis_channel',
+                        'set_channel_labels', 'set_hardware'].includes(msg.command)) {
+                        if (Number.isInteger(msg.analysis_channel)) analysisChannelIndex = msg.analysis_channel;
+                        if (msg.command === 'set_analysis_channel') analysisInputPending = false;
+                        const analysisInput = document.getElementById('analysis-input');
+                        channelNames.forEach((name, index) => {
+                            if (analysisInput.options[index].textContent !== name) {
+                                analysisInput.options[index].textContent = name;
+                            }
+                        });
+                        if (!analysisInputPending && analysisInput.value !== String(analysisChannelIndex)) {
+                            analysisInput.value = String(analysisChannelIndex);
+                        }
+                    }
                     if (msg.hardware) {
                         hardwareState = msg.hardware;
                         populateHardwareFields();
@@ -849,8 +885,7 @@
             if (Object.prototype.hasOwnProperty.call(controllerSettings, parameter.key)) {
                 return controllerSettings[parameter.key];
             }
-            const runtimeValues = { analysis_channel: analysisChannelIndex,
-                pulse_threshold_std: pulseThresholdStd, pulse_window_sec: pulseWindowSec,
+            const runtimeValues = { pulse_threshold_std: pulseThresholdStd, pulse_window_sec: pulseWindowSec,
                 pulse_polarity: pulsePolarity };
             return Object.prototype.hasOwnProperty.call(runtimeValues, parameter.key)
                 ? runtimeValues[parameter.key] : parameter.default;
@@ -1033,6 +1068,9 @@
             if (channelName1) channelName1.disabled = isRecording;
             const applyNames = document.getElementById('apply-channel-names');
             if (applyNames) applyNames.disabled = isRecording;
+            const analysisInput = document.getElementById('analysis-input');
+            const analysisLocked = !editableFieldsInitialized || isArmed || isRecording || analysisInputPending;
+            if (analysisInput.disabled !== analysisLocked) analysisInput.disabled = analysisLocked;
             if (recordingFilename) recordingFilename.disabled = isRecording;
             ['hardware-device','hardware-ai0','hardware-ai1','hardware-ao0','apply-hardware',
              'hardware-gain0','hardware-gain1','apply-gains'].forEach(id => {
@@ -1086,10 +1124,7 @@
                         : parameter.kind === 'choice'
                             ? parameter.choices.find(choice => String(choice) === fields[0].value)
                             : fields[0].value;
-                if (parameter.key === 'analysis_channel') {
-                    ws.send(JSON.stringify({ command: 'set_analysis_channel', index: value }));
-                    if ((parameter.target || 'constructor') === 'constructor') settings[parameter.key] = value;
-                } else if (parameter.target === 'runtime') {
+                if (parameter.target === 'runtime') {
                     const runtimeCommands = {
                         pulse_threshold_std: ['set_pulse_threshold', 'pulse_threshold_std'],
                         pulse_window_sec: ['set_pulse_window', 'pulse_window_sec'],
@@ -1104,6 +1139,13 @@
             if (constructorParameters.length) {
                 ws.send(JSON.stringify({ command: 'set_controller_settings', settings }));
             }
+        }
+
+        function selectAnalysisInput(value) {
+            if (!ws || ws.readyState !== WebSocket.OPEN || analysisInputPending) return;
+            analysisInputPending = true;
+            updateButtonsVisually();
+            ws.send(JSON.stringify({ command: 'set_analysis_channel', index: Number(value) }));
         }
 
         function toggleRecording() {

@@ -77,6 +77,19 @@ def load_replay(path: str | Path) -> ReplayData:
         return _load_legacy(f, path)
 
 
+def signal_generator_pulses(seconds: float, sample_rate_hz: float = 20_000.0, *,
+                            rate_hz: float = 5.0, width_ms: float = 50.0,
+                            amplitude_mV: float = 100.0) -> ReplayData:
+    """Dry-test input: a square pulse train on input 1 (AI0), as from a signal generator."""
+    t = np.arange(int(round(seconds * sample_rate_hz))) / sample_rate_hz
+    pulse = np.where((t % (1.0 / rate_hz)) < width_ms / 1000.0, amplitude_mV, 0.0)
+    return ReplayData(np.vstack((pulse, np.zeros_like(pulse))), float(sample_rate_hz),
+                      ("AI0", "AI1"), ("input_1", "input_2"), 0,
+                      {"source": "signal_generator_pulses", "rate_hz": rate_hz,
+                       "width_ms": width_ms, "amplitude_mV": amplitude_mV},
+                      raw_V=np.vstack((pulse, np.zeros_like(pulse))) / 1000.0)
+
+
 def _load_canonical(f: h5py.File, path: Path) -> ReplayData:
     version = int(f.attrs.get("schema_version", -1))
     if version != CANONICAL_VERSION:

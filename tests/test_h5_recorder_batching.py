@@ -32,7 +32,7 @@ def _blocks(config: app.AppConfig) -> list[app.RecordBlock]:
             event = {
                 "pulse_id": f"p{index}", "status": "rendered_for_ao",
                 "generation": generation, "source_onset_sample_index": start + 90,
-                "target_onset_sample_index": start + 90 + config.ao_lead_samples,
+                "target_onset_sample_index": start + 90,
             }
         diagnostics = {
             "ready": True, "calibrated": True, "state": "ready",
@@ -49,7 +49,7 @@ def _blocks(config: app.AppConfig) -> list[app.RecordBlock]:
         }
         blocks.append(app.RecordBlock(
             sample_index=start,
-            ao_target_sample_index=start + config.ao_lead_samples,
+            ao_target_sample_index=start,
             ai=ai,
             raw_esn=np.full((1, count), 0.1 + index, dtype=np.float64),
             model_esn=np.full((1, count), 1.1 + index, dtype=np.float64),
@@ -150,10 +150,7 @@ class H5RecorderBatchingTests(unittest.TestCase):
                 diagnostics = file["diagnostics/blocks"][:]
                 np.testing.assert_array_equal(diagnostics["sample_offset"], [0, 100, 200, 300, 400])
                 np.testing.assert_array_equal(diagnostics["ai_sample_index"], [100, 200, 300, 415, 515])
-                np.testing.assert_array_equal(
-                    diagnostics["ao_target_sample_index"],
-                    [start + config.ao_lead_samples for start in (100, 200, 300, 415, 515)],
-                )
+                np.testing.assert_array_equal(diagnostics["ao_target_sample_index"], [100, 200, 300, 415, 515])
                 np.testing.assert_array_equal(diagnostics["sample_count"], [100] * 5)
                 np.testing.assert_allclose(diagnostics["raw_esn_mean_V"], [0.1, 1.1, 2.1, 3.1, 4.1])
 
@@ -176,7 +173,7 @@ class H5RecorderBatchingTests(unittest.TestCase):
                 action_rows = file["events/action_stages"][:]
                 self.assertEqual([row.decode().rstrip("\x00") for row in action_rows["request_id"]],
                                  ["external-first", "p1", "p4"])
-                np.testing.assert_array_equal(action_rows["sample_index"], [7_777, 2_290, 2_605])
+                np.testing.assert_array_equal(action_rows["sample_index"], [7_777, 290, 605])
 
     def test_metadata_and_one_shot_action_flush_failures_leave_incomplete_file_and_stop_owner(self) -> None:
         for failure_point in ("controller_metadata", "action_flush"):
@@ -216,7 +213,7 @@ class H5RecorderBatchingTests(unittest.TestCase):
 
                 block = _blocks(config)[0]
                 recorder.submit(block)
-                recorder.submit(replace(block, sample_index=200, ao_target_sample_index=200 + config.ao_lead_samples))
+                recorder.submit(replace(block, sample_index=200, ao_target_sample_index=200))
                 self.assertTrue(failure_seen.wait(2.0))
                 deadline = time.monotonic() + 2.0
                 while recorder.error is None and time.monotonic() < deadline:

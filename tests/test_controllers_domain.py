@@ -443,16 +443,16 @@ def test_rule_rejects_invalid_threshold_configuration(kwargs):
 
 def test_explicit_analysis_channel_is_independent_of_biological_labels():
     fs = 1000
-    c = RuleController(fs, analysis_channel=1)
+    c = RuleController(fs)
     c.envelope.baseline = (.1, .02)
     x = np.random.default_rng(33).normal(size=100)
     samples = np.vstack((np.zeros(100), x))
-    data = ControllerInput(samples, 0, fs, 0, np.ones(100, bool), np.zeros(100, bool),
+    data = ControllerInput(samples, 0, fs, 1, np.ones(100, bool), np.zeros(100, bool),
         ("cortex-input", "ca3-input"), ("cortex", "ca3"), 99, "CA3", 1)
     c.step(data)
     assert c._source[1] == 1
     assert c._source[2] == "ca3-input"
-    duplicate = ControllerInput(samples, 100, fs, 0, np.ones(100, bool), np.zeros(100, bool),
+    duplicate = ControllerInput(samples, 100, fs, 1, np.ones(100, bool), np.zeros(100, bool),
         ("a", "b"), ("CA3", "ca3"), 199, "CA3", 1)
     c.step(duplicate)
     assert c._source[1] == 1

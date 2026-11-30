@@ -1,4 +1,0 @@
-# Historical compatibility file. The supported live environment is pinned in
-# requirements.txt. Use requirements-legacy-migration.txt only inside an
-# isolated environment when converting a trusted ReservoirPy pickle.
--r requirements.txt

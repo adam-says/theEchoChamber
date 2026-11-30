@@ -27,3 +27,4 @@ recordings/
 # Local logs and generated plots
 *.log
 echo-plot.png
+*.bundle

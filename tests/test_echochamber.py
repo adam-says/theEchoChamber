@@ -24,7 +24,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
         single = np.full((1, count), value, dtype=np.float64)
         return app.RecordBlock(
             sample_index=start,
-            ao_target_sample_index=start + count,
+            ao_target_sample_index=start,
             ai=pair,
             raw_esn=single,
             model_esn=single + 1.0,
@@ -75,8 +75,7 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 blocks = recording["diagnostics/blocks"][:]
                 np.testing.assert_array_equal(blocks["armed"], [0, 1])
                 np.testing.assert_array_equal(
-                    blocks["ao_target_sample_index"],
-                    [100 + config.chunk_size, 100 + 2 * config.chunk_size + 5],
+                    blocks["ao_target_sample_index"], [100, 100 + config.chunk_size + 5],
                 )
                 metadata = json.loads(recording.attrs["metadata_json"])
                 self.assertEqual(metadata["format_tag"], "echoChamber_H5_v6")
@@ -281,8 +280,12 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 self.assertEqual(labels, ["AI0", "AI1"])
                 self.assertEqual(regions, ["AI0", "AI1"])
 
-    def test_action_stages_are_sparse_but_keep_pulse_and_drain_lifecycle(self) -> None:
-        from controllers import PulseEvent
+    def test_action_stages_are_sparse_but_keep_pulse_lifecycle(self) -> None:
+        from controllers import PulseAoOutcome, PulseEvent
+
+        class Core(app.ProcessingCore):
+            def _publish_ui(self, *args, **kwargs):
+                pass
 
         with tempfile.TemporaryDirectory() as directory:
             config = app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0,
@@ -292,50 +295,39 @@ class EchoChamberRecorderTests(unittest.TestCase):
             state = app.RuntimeState(
                 esn_ready=False, start_paused=False, electrode_labels=("CA3", "Cortex"), analysis_channel_index=1,
                 pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
-                controller_ready={"esn": False, "rule": True, "pid": True},
+                controller_ready={"esn": False, "rule": True, "pid": True}, finite_output=True,
             )
-            scheduler = app.SimulatedAoScheduler(config, state, recorder)
-            for _ in range(20):
-                scheduler.advance()
+            core = Core(config, state, app.EsnRuntime(None, config), recorder, object(), None, app.Telemetry())
+            # Idle AO produces no action rows.
+            self.assertEqual(core.drain_ao_notifications(), 0)
             with recorder._action_stage_lock:
                 self.assertEqual(recorder._pending_action_stages, [])
 
-            def submit_pulse(pulse_id: str, target_block: int, generation: int) -> int:
-                target_onset = target_block * config.chunk_size + 80
-                source_onset = target_onset - config.ao_lead_samples
-                event = PulseEvent(pulse_id, source_onset, source_onset, target_onset,
-                                   "rendered_for_ao", generation, 20, source_onset + 99)
+            def submit_pulse(pulse_id: str, source_block: int, generation: int, status: str) -> None:
+                onset = source_block * config.chunk_size + 80
+                event = PulseEvent(pulse_id, onset, onset, onset,
+                                   "rendered_for_ao", generation, 20, onset + 99)
                 command = np.zeros((1, config.chunk_size), dtype=np.float64)
                 command[0, 80:100] = 0.2
                 diagnostics = {
                     "ready": True, "calibrated": True, "state": "ready",
-                    "action_kind": "pulse_events", "latest_sample_index": source_onset + 99,
+                    "action_kind": "pulse_events", "latest_sample_index": onset + 99,
                     "pulse_events": [app.dataclasses.asdict(event)],
                 }
                 block = replace(
-                    self.make_block(source_onset, config.chunk_size, 0.0, 2.0),
+                    self.make_block(source_block * config.chunk_size, config.chunk_size, 0.0, 2.0),
                     safe_ao=command, controller_id="rule", config_generation=generation,
                     controller_diagnostics=diagnostics,
                 )
                 recorder.submit(block)
-                self.assertTrue(scheduler.submit(target_block, command[0], generation, (event,)))
-                return target_onset
+                core.enqueue_ao_outcome(PulseAoOutcome(
+                    pulse_id, generation, onset, onset + 20, status, "",
+                    onset, onset, onset + 99, "rule"))
 
-            first_target = scheduler._next_write_block
-            submit_pulse("pulse-commit", first_target, state.snapshot().generation)
-            for _ in range(12):
-                scheduler.advance()
-            second_target = scheduler._next_write_block + 40
-            submit_pulse("pulse-cancel", second_target, state.snapshot().generation)
-            state.set_mode("closed-loop")
-            for _ in range(100):
-                scheduler.advance()
-                if not state.snapshot().transition_pending:
-                    break
-            self.assertFalse(state.snapshot().transition_pending)
-            state.fault("recorded fault zero substitution")
-            for _ in range(12):
-                scheduler.advance()
+            generation = state.snapshot().generation
+            submit_pulse("pulse-commit", 0, generation, "committed")
+            submit_pulse("pulse-cancel", 12, generation, "cancelled")
+            self.assertEqual(core.drain_ao_notifications(), 2)
 
             recorder.stop_recording()
             recorder.close()
@@ -344,13 +336,11 @@ class EchoChamberRecorderTests(unittest.TestCase):
                 stages = [(row["request_id"].decode().rstrip("\x00"),
                            row["stage"].decode().rstrip("\x00")) for row in rows]
                 self.assertIn(("pulse-commit", "rendered_for_ao"), stages)
-                self.assertIn(("pulse-commit", "ao_committed"), stages)
+                self.assertIn(("pulse-commit", "ao_commit"), stages)
                 self.assertIn(("pulse-cancel", "rendered_for_ao"), stages)
-                self.assertIn(("pulse-cancel", "cancelled"), stages)
-                self.assertTrue(any(stage == "drain_acknowledged" for _, stage in stages))
-                self.assertTrue(any(stage == "zero_substituted" for _, stage in stages))
+                self.assertIn(("pulse-cancel", "ao_cancelled"), stages)
                 self.assertFalse(any(stage == "simulated_generated" for _, stage in stages))
-                self.assertFalse(any(stage == "ao_committed" and not request_id
+                self.assertFalse(any(stage == "ao_commit" and not request_id
                                      for request_id, stage in stages))
 
     def test_recording_started_while_paused_excludes_dummy_nan_frames(self) -> None:

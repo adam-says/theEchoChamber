@@ -198,7 +198,6 @@ class AppConfig:
     ai_driver_buffer_ms: float = _ACQUISITION_DEFAULTS["ai_driver_buffer_ms"]
     ai_queue_ms: float = _ACQUISITION_DEFAULTS["ai_queue_ms"]
     measure_ai_backlog: bool = False
-    ao_target_lead_ms: float = APP_DEFAULTS.value("clocked_mock", "ao_target_lead_ms")
     stimulation_recovery_ms: float = _ACQUISITION_DEFAULTS["stimulation_recovery_ms"]
     passthrough_dc_block_hz: float = DEFAULT_PASSTHROUGH_DC_BLOCK_HZ
     pulse_threshold_std: float = DEFAULT_PULSE_THRESHOLD_STD
@@ -249,23 +248,10 @@ class AppConfig:
     def chunk_size(self) -> int:
         return int(round(self.sample_rate * self.processing_block_ms / 1_000.0))
 
-    @property
-    def ao_lead_samples(self) -> int:
-        return int(round(self.sample_rate * self.ao_target_lead_ms / 1_000.0))
-
-    @property
-    def ao_lead_chunks(self) -> int:
-        return self.ao_lead_samples // self.chunk_size
-
-    @property
-    def ao_deadline_samples(self) -> int:
-        """Derived safe-command deadline; not an experiment setting."""
-        return max(2 * self.chunk_size, self.ao_lead_samples // 2)
-
     def _physical(self, channel: str) -> str:
         return channel if "/" in channel else f"{self.device}/{channel}"
 
-    def validate(self, *, clocked_ao: bool = True) -> None:
+    def validate(self) -> None:
         if len(self.ai_channels) != 2 or len(set(self.ai_channels)) != 2:
             raise ValueError("exactly two distinct LFP AI channels are required")
         if len(self.amplifier_gain) != 2 or not all(
@@ -288,16 +274,6 @@ class AppConfig:
         if not all(math.isfinite(value) and value > 0
                    for value in (self.ai_driver_buffer_ms, self.ai_queue_ms)):
             raise ValueError("AI buffer durations must be finite and positive")
-        if clocked_ao:
-            if not math.isfinite(self.ao_target_lead_ms) or self.ao_target_lead_ms <= 0:
-                raise ValueError("ao_target_lead_ms must be finite and positive")
-            exact_lead_samples = self.sample_rate * self.ao_target_lead_ms / 1_000.0
-            if not math.isclose(exact_lead_samples, round(exact_lead_samples)):
-                raise ValueError("ao_target_lead_ms must resolve to a whole number of samples")
-            if self.ao_lead_samples % self.chunk_size:
-                raise ValueError("AO target lead must resolve to a whole number of processing chunks")
-            if self.ao_lead_chunks < 4:
-                raise ValueError("AO target lead must contain at least four processing chunks")
         if not math.isfinite(self.stimulation_recovery_ms) or self.stimulation_recovery_ms < 0:
             raise ValueError("stimulation_recovery_ms must be finite and non-negative")
         if self.passthrough_dc_block_hz < 0:
@@ -766,6 +742,8 @@ class RuntimeState:
             if self._armed:
                 raise ValueError("disarm output before changing the analysis channel")
             if index != self._analysis_channel_index:
+                if self._recording:
+                    raise ValueError("stop recording before changing the analysis input")
                 self._analysis_channel_index = int(index)
                 self._calibration_epoch += 1
                 for item in controller_definitions():
@@ -1255,14 +1233,11 @@ class H5Recorder:
                 self._data_path.unlink()
             self._file = h5py.File(self._data_path, "x", libver="latest")
             meta = dict(self.metadata)
-            finite_ao = meta.get("ao_scheduler") == "finite-on-demand"
             meta.update({
                 "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "data_file": self._data_path.name,
                 "format": "Echo Chamber HDF5 v6; armed-mode controller configuration events",
                 "format_tag": H5_FORMAT_TAG,
-                "ao_pipeline_delay_samples": None if finite_ao else self.config.ao_lead_samples,
-                "ao_pipeline_delay_seconds": None if finite_ao else self.config.ao_lead_samples / self.config.sample_rate,
                 "lfp_scaling": {
                     "formula": "electrode_mV = ai_raw_V * 1000 / amplifier_gain",
                     "amplifier_gain": list(self.config.amplifier_gain),
@@ -2248,7 +2223,6 @@ class ProcessingCore:
         self._last_controller_generation = -1
         self._last_diagnostics: dict[str, Any] = {}
         self._recording_settings_cache: tuple[StateSnapshot, str] | None = None
-        self._stimulated_intervals: list[tuple[int, int]] = []
         self._active_controller = initial_state.controller
         self._feature_signature: Optional[tuple[Any, ...]] = None
         self._source_interpretation_signature: Optional[tuple[Any, ...]] = None
@@ -2257,10 +2231,7 @@ class ProcessingCore:
         self._actuator_lock = threading.RLock()
         self._last_pulse_events: tuple[Any, ...] = ()
         self._last_admitted_pulse_plans: tuple[SafetyAdmittedPulsePlan, ...] = ()
-        self._actuator_commits: queue.SimpleQueue[tuple[str, int]] = queue.SimpleQueue()
         self._pulse_ao_outcomes: queue.Queue[PulseAoOutcome] = queue.Queue(maxsize=512)
-        self._ao_feedback: queue.SimpleQueue[tuple[int, bool, str]] = queue.SimpleQueue()
-        self._local_account_sink: Any = None
         self.last_processed_generation = state.snapshot().generation
 
     @property
@@ -2303,33 +2274,21 @@ class ProcessingCore:
         if end_sample_index <= first_sample_index:
             return
         with self._actuator_lock:
-            finalized = self.actuator.limit_accounting_to_committed()
+            self.actuator.limit_accounting_to_committed()
             pieces = self.actuator.account_source_interval(
                 first_sample_index, end_sample_index - first_sample_index, committed_only=True)
         cursor = first_sample_index
-        accounted: dict[str, int] = {}
         for position, waveform, _pulse_id in pieces:
             if position > cursor:
                 self._age_safety_zeros(position - cursor)
             _, reason = self.safety.process(waveform)
             if reason:
                 self.state.fault(f"stimulation safety trip while settling source gap: {reason}")
-            accounted[_pulse_id] = position + waveform.size
             cursor = position + waveform.size
         if cursor < end_sample_index:
             self._age_safety_zeros(end_sample_index - cursor)
-        finalized_by_id = {pulse_id: (watermark, final_end)
-                           for pulse_id, watermark, final_end in finalized}
-        for pulse_id, watermark in accounted.items():
-            self._publish_local_account(
-                pulse_id, watermark, finalized_by_id.get(pulse_id, (watermark, None))[1])
-        for pulse_id, (watermark, final_end) in finalized_by_id.items():
-            self._publish_local_account(pulse_id, accounted.get(pulse_id, watermark), final_end)
         with self._actuator_lock:
             self.actuator.retire_accounted()
-
-    def commit_actuator_event(self, pulse_id: str, samples: int) -> None:
-        self._actuator_commits.put((pulse_id, samples))
 
     def enqueue_ao_outcome(self, outcome: PulseAoOutcome) -> None:
         """Queue scheduler facts for processing-thread application; never waits on AO I/O."""
@@ -2350,22 +2309,6 @@ class ProcessingCore:
                 self.actuator.apply_ao_outcome(outcome)
             self._record_pulse_outcome(outcome)
             drained += 1
-        while True:
-            try:
-                self._actuator_commits.get_nowait()
-            except queue.Empty:
-                break
-            # Legacy commit callbacks are observational only. Typed AO range
-            # outcomes remain the sole commitment authority.
-        while True:
-            try:
-                feedback_generation, accepted, reason = self._ao_feedback.get_nowait()
-            except queue.Empty:
-                break
-            if feedback_generation == snapshot.generation:
-                self._feedback = ActuatorFeedback(accepted, reason, applied_rate_hz=None,
-                                                  armed=snapshot.armed)
-                drained += 1
         return drained
 
     def drain_ao_notifications(self) -> int:
@@ -2377,20 +2320,6 @@ class ProcessingCore:
         run a controller, update safety history, or advance the source index.
         """
         return self._drain_ao_notifications(self.state.snapshot())
-
-    def record_ao_outcome(self, generation: int, accepted: bool, reason: str) -> None:
-        self._ao_feedback.put((generation, accepted, reason))
-
-    def set_local_account_sink(self, sink: Any) -> None:
-        """Bind a scheduler enqueue function for cumulative source watermarks."""
-        self._local_account_sink = sink
-
-    def _publish_local_account(self, pulse_id: str, accounted_until: int,
-                               finalized_end: int | None = None) -> None:
-        sink = self._local_account_sink
-        if sink is not None:
-            sink(pulse_id, int(accounted_until),
-                 None if finalized_end is None else int(finalized_end))
 
     def _record_pulse_outcome(self, outcome: PulseAoOutcome) -> None:
         if self.recorder is None:
@@ -2413,13 +2342,11 @@ class ProcessingCore:
         all_ai: np.ndarray,
         *,
         sample_index: Optional[int] = None,
-        ao_target_sample_index: Optional[int] = None,
         input_is_electrode_mV: bool = False,
         raw_ai_V: Optional[np.ndarray] = None,
         input_roles: Optional[tuple[str, str]] = None,
         input_labels: Optional[tuple[str, str]] = None,
         input_analysis_channel_index: Optional[int] = None,
-        finite_ao: bool = False,
         submit_pulse: Any = None,
     ) -> tuple[np.ndarray, np.ndarray, float, Optional[str]]:
         snapshot = self.state.snapshot()
@@ -2433,9 +2360,6 @@ class ProcessingCore:
         self._drain_ao_notifications(snapshot)
         source_sample_index = self.sample_index if sample_index is None else int(sample_index)
         self.sample_index = source_sample_index
-        command_target_index = (
-            source_sample_index if ao_target_sample_index is None else int(ao_target_sample_index)
-        )
         input_analysis_channel = snapshot.analysis_channel_index if input_analysis_channel_index is None else int(input_analysis_channel_index)
         labels = tuple(input_labels or snapshot.electrode_labels)
         roles = tuple(input_roles or ("input_1", "input_2"))
@@ -2448,16 +2372,13 @@ class ProcessingCore:
         electrode_lfp_mv = lfp.copy() if input_is_electrode_mV else lfp * (
             1_000.0 / np.asarray(self.config.amplifier_gain, dtype=np.float64)
         ).reshape(2, 1)
-        block_end = source_sample_index + electrode_lfp_mv.shape[1]
         if (snapshot.acquiring and self._last_source_end is not None
                 and source_sample_index < self._last_source_end):
             raise ValueError("out-of-order source block would rewind safety history")
-        self._stimulated_intervals = [(a, b) for a, b in self._stimulated_intervals if b > source_sample_index]
+        # shortcut: no stimulus-artifact mask. A finite pulse starts when NI starts the
+        # task, with no known onset on the AI clock, so artifacts reach the controllers
+        # unmasked. Upgrade by masking from committed pulses plus the measured AO-to-AI latency.
         stimulated = np.zeros(electrode_lfp_mv.shape[1], dtype=bool)
-        for start, stop in self._stimulated_intervals:
-            lo, hi = max(start, source_sample_index), min(stop, block_end)
-            if lo < hi:
-                stimulated[lo-source_sample_index:hi-source_sample_index] = True
         source_context_changed = bool(
             snapshot.acquiring and self._source_interpretation_signature is not None
             and source_interpretation_signature != self._source_interpretation_signature
@@ -2576,7 +2497,6 @@ class ProcessingCore:
         controller_preview = np.zeros((1, self.config.chunk_size), dtype=np.float64)
         accounting_command = np.zeros(self.config.chunk_size, dtype=np.float64)
         possible_accounted: list[tuple[str, int, int, dict[str, int | str | None]]] = []
-        fault_finalized_accounts: tuple[tuple[str, int, int], ...] = ()
         if (not snapshot.transition_pending and snapshot.acquiring and snapshot.mode == "closed-loop"
                 and snapshot.controller != "none" and snapshot.fault is None):
             controller = self.controllers.get(snapshot.controller)
@@ -2652,8 +2572,7 @@ class ProcessingCore:
                     sample_count=self.config.chunk_size, sample_rate_hz=self.config.sample_rate,
                     armed=snapshot.armed, validity_mask=valid,
                     amplitude_v=snapshot.stim_gain, generation=snapshot.generation,
-                    scheduler_lead_samples=0 if finite_ao else self.config.ao_lead_samples,
-                    enforce_sample_interval=not finite_ao,
+                    enforce_sample_interval=False,  # the finite AO worker owns the onset interval
                     latest_sample_index=source_sample_index + self.config.chunk_size - 1,
                     controller_id=snapshot.controller,
                 )
@@ -2662,16 +2581,6 @@ class ProcessingCore:
             raw = act.waveform_v.reshape(1, -1)
             command = raw.copy()
             pulse_fired = (raw != 0).astype(np.float64)
-            # Finite AO has no scheduled physical onset on the AI clock.
-            # Only clocked output can use these indices for an artifact mask.
-            for event in (() if finite_ao else act.pulse_events):
-                if event.status in {"rendered_for_ao", "committed_tail_rendered"}:
-                    start = event.target_onset_sample_index
-                    stop = start + round(self.actuator.pulse_duration_ms * self.config.sample_rate / 1000.0)
-                    stop += round(self.config.stimulation_recovery_ms * self.config.sample_rate / 1000.0)
-                    self._stimulated_intervals.append((start, stop))
-                    if source_sample_index <= start < source_sample_index + self.config.chunk_size:
-                        pulse_threshold[0, start-source_sample_index] = result.diagnostics.target_z
             diagnostics.update({"requested_rate_hz": act.requested_rate_hz,
                                 "rendered_pulse_count": act.rendered_count,
                                 "actuator_reason": act.reason,
@@ -2687,7 +2596,7 @@ class ProcessingCore:
             with self._actuator_lock:
                 self.actuator.disarm()
                 if snapshot.fault is not None:
-                    fault_finalized_accounts = self.actuator.limit_accounting_to_committed()
+                    self.actuator.limit_accounting_to_committed()
                 pieces = self.actuator.account_source_interval(
                     source_sample_index, self.config.chunk_size, possible_only=True)
                 for position, waveform, pulse_id in pieces:
@@ -2696,11 +2605,7 @@ class ProcessingCore:
                     origin = self.actuator.pulse_origin(pulse_id)
                     if origin is not None:
                         possible_accounted.append((pulse_id, position, position + waveform.size, origin))
-                    self._publish_local_account(pulse_id, position + waveform.size)
-                canceled_accounts = self.actuator.advance_cancelled_accounting(
-                    source_sample_index, self.config.chunk_size)
-                for pulse_id, watermark in canceled_accounts:
-                    self._publish_local_account(pulse_id, watermark)
+                self.actuator.advance_cancelled_accounting(source_sample_index, self.config.chunk_size)
             raw = np.zeros((1, self.config.chunk_size), dtype=np.float64)
             command.fill(0.0)
             self._last_pulse_events = ()
@@ -2778,14 +2683,9 @@ class ProcessingCore:
             safe.fill(0.0)
         if not safety_reason:
             with self._actuator_lock:
-                account_updates = self.actuator.mark_source_accounted(
+                self.actuator.mark_source_accounted(
                     source_sample_index, self.config.chunk_size,
                     committed_only=snapshot.fault is not None)
-            if snapshot.fault is not None:
-                accounted_by_id = dict(account_updates)
-                for pulse_id, old_watermark, final_end in fault_finalized_accounts:
-                    self._publish_local_account(
-                        pulse_id, accounted_by_id.get(pulse_id, old_watermark), final_end)
         if output_permitted and not safety_reason and actuator_plans:
             events_by_id = {event.pulse_id: event for event in self._last_pulse_events}
             admitted: list[SafetyAdmittedPulsePlan] = []
@@ -2850,7 +2750,7 @@ class ProcessingCore:
 
         if snapshot.recording and snapshot.acquiring:
             self.recorder.submit(RecordBlock(
-                source_sample_index, command_target_index, recording_ai.copy(), raw.copy(), model_esn.copy(),
+                source_sample_index, source_sample_index, recording_ai.copy(), raw.copy(), model_esn.copy(),
                 pulse_threshold.copy(), pulse_peak.copy(), pulse_fired.copy(), safe.copy(),
                 actual_stim.copy() if actual_stim is not None else None,
                 snapshot.armed,
@@ -3083,1384 +2983,6 @@ class BaseDaq:
         self.last_command.fill(0.0)
 
 
-@dataclass
-class AoScheduleStats:
-    submitted_blocks: int = 0
-    zero_substitutions: int = 0
-    late_commands: int = 0
-    active_demand_misses: int = 0
-    pulse_tail_misses: int = 0
-    pulse_committed_samples: int = 0
-    fault_rejections: int = 0
-    cancelled_blocks: int = 0
-    reconciled_blocks: int = 0
-    min_queued_samples: Optional[int] = None
-    max_write_ms: float = 0.0
-    max_loop_pause_ms: float = 0.0
-    lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def submitted(self, late: bool) -> None:
-        with self.lock:
-            self.submitted_blocks += 1
-            self.late_commands += int(late)
-
-    def fault_rejected(self) -> None:
-        with self.lock:
-            self.fault_rejections += 1
-
-    def cancelled(self) -> None:
-        with self.lock:
-            self.cancelled_blocks += 1
-
-    def refill(self, queued: int, zeros: int, write_ms: float, pause_ms: float) -> None:
-        with self.lock:
-            self.zero_substitutions += zeros
-            self.min_queued_samples = queued if self.min_queued_samples is None else min(self.min_queued_samples, queued)
-            self.max_write_ms = max(self.max_write_ms, write_ms)
-            self.max_loop_pause_ms = max(self.max_loop_pause_ms, pause_ms)
-
-    def snapshot(self) -> dict[str, Any]:
-        with self.lock:
-            return {
-                "submitted_blocks": self.submitted_blocks,
-                "zero_substitutions": self.zero_substitutions,
-                "late_commands": self.late_commands,
-                "active_demand_misses": self.active_demand_misses,
-                "pulse_tail_misses": self.pulse_tail_misses,
-                "pulse_committed_samples": self.pulse_committed_samples,
-                "fault_rejections": self.fault_rejections,
-                "cancelled_blocks": self.cancelled_blocks,
-                "reconciled_blocks": self.reconciled_blocks,
-                "min_queued_samples": self.min_queued_samples,
-                "max_write_ms": self.max_write_ms,
-                "max_loop_pause_ms": self.max_loop_pause_ms,
-            }
-
-
-class AoDrainBarrier:
-    """Tracks successfully written command samples and counter-based drain completion."""
-
-    def __init__(self) -> None:
-        self.last_nonzero_end = 0
-        self.last_zero_commit_end = 0
-        self.pending_generation: Optional[int] = None
-        self.end_sample = 0
-
-    def committed(self, first_sample: int, blocks: list[np.ndarray], chunk_size: int) -> None:
-        end = first_sample + len(blocks) * chunk_size
-        all_zero = True
-        for offset, block in enumerate(blocks):
-            nonzero = np.flatnonzero(np.asarray(block) != 0.0)
-            if nonzero.size:
-                all_zero = False
-                self.last_nonzero_end = max(self.last_nonzero_end,
-                                            first_sample + offset * chunk_size + int(nonzero[-1]) + 1)
-        if all_zero:
-            self.last_zero_commit_end = end
-
-    def committed_samples(self, first_sample: int, samples: np.ndarray) -> None:
-        values = np.asarray(samples, dtype=np.float64).reshape(-1)
-        if values.size == 0:
-            return
-        nonzero = np.flatnonzero(values != 0.0)
-        if nonzero.size:
-            self.last_nonzero_end = max(self.last_nonzero_end,
-                                        int(first_sample) + int(nonzero[-1]) + 1)
-        else:
-            self.last_zero_commit_end = max(self.last_zero_commit_end,
-                                            int(first_sample) + values.size)
-
-    def begin(self, generation: int, generated_sample_count: int) -> None:
-        self.pending_generation = generation
-        self.end_sample = max(generated_sample_count, self.last_nonzero_end)
-
-    def preserve_until(self, exclusive_end: int) -> None:
-        self.end_sample = max(self.end_sample, int(exclusive_end))
-
-    def drained(self, generation: int, generated_sample_count: int) -> bool:
-        # ``generated_sample_count`` is the next sample index to be generated.
-        # Reaching exclusive_end means only samples through exclusive_end - 1
-        # have left the device buffer; one additional generated sample proves
-        # the first post-output sample (zero) has actually advanced.
-        barrier_end = self.end_sample + 1
-        return (self.pending_generation == generation
-                and generated_sample_count >= barrier_end
-                and self.last_zero_commit_end >= barrier_end)
-
-    def acknowledge(self) -> None:
-        self.pending_generation = None
-
-
-class AoCommandLifecycle:
-    """Shared reservation, generation cancellation and pulse-tail policy for NI and mock AO."""
-
-    def __init__(self) -> None:
-        self.commands: dict[int, tuple[np.ndarray, int, tuple[Any, ...]]] = {}
-        self.committed_pulse_samples: dict[str, int] = {}
-        self.pulse_exclusive_ends: dict[str, int] = {}
-        # Successfully written AO blocks remain recognizable until the sample
-        # clock consumes them. This bounded ledger makes a later source-timeline
-        # tail submission idempotent without writing or acknowledging it twice.
-        self.owned_blocks: dict[int, tuple[np.ndarray, int, tuple[Any, ...]]] = {}
-        self.max_owned_blocks = 512
-        self.pulse_local_required_end: dict[str, int] = {}
-        self.pulse_plan_end: dict[str, int] = {}
-        self.pulse_local_accounted_until: dict[str, int] = {}
-        self.pulse_source_onset: dict[str, int] = {}
-        self.pulse_target_onset: dict[str, int] = {}
-        self.pulse_waveform_size: dict[str, int] = {}
-        self.pulse_ao_status: dict[str, np.ndarray] = {}
-        self.pulse_local_finalized: set[str] = set()
-        self.reserved_blocks: dict[int, tuple[np.ndarray, int, tuple[Any, ...]]] = {}
-
-    @staticmethod
-    def _ownership_signature(events: tuple[Any, ...]) -> tuple[tuple[Any, ...], ...]:
-        return tuple(sorted((
-            event.pulse_id, int(event.generation), int(event.source_onset_sample_index),
-            int(event.target_onset_sample_index), int(event.rendered_sample_count),
-        ) for event in events if getattr(event, "pulse_id", None)))
-
-    def reconcile_owned(self, target: int, waveform: np.ndarray,
-                        events: tuple[Any, ...]) -> bool | None:
-        """Return True for an exact idempotent resend, False for conflict, else None."""
-        owned = self.owned_blocks.get(int(target))
-        if owned is None:
-            return None
-        incoming = np.asarray(waveform, dtype=np.float64).reshape(-1)
-        same_waveform = incoming.shape == owned[0].shape and np.array_equal(incoming, owned[0])
-        incoming_owner = self._ownership_signature(tuple(events))
-        owned_owner = self._ownership_signature(owned[2])
-        if same_waveform and incoming_owner and incoming_owner == owned_owner:
-            return True
-        return False
-
-    def record_owned(self, target: int, waveform: np.ndarray, generation: int,
-                     events: tuple[Any, ...]) -> None:
-        if len(self.owned_blocks) >= self.max_owned_blocks and target not in self.owned_blocks:
-            raise RuntimeError("AO ownership ledger reached its bounded capacity")
-        self.owned_blocks[int(target)] = (
-            np.asarray(waveform, dtype=np.float64).reshape(-1).copy(), int(generation), tuple(events))
-
-    def pulse_outcomes(self, target: int, entry: tuple[np.ndarray, int, tuple[Any, ...]],
-                       chunk_size: int, status: str, reason: str = "", *,
-                       sample_start: int | None = None,
-                       sample_end: int | None = None) -> tuple[PulseAoOutcome, ...]:
-        block_start = int(target) * int(chunk_size)
-        block_end = block_start + int(chunk_size)
-        if sample_start is not None:
-            block_start = max(block_start, int(sample_start))
-        if sample_end is not None:
-            block_end = min(block_end, int(sample_end))
-        outcomes: list[PulseAoOutcome] = []
-        seen: set[str] = set()
-        for event in entry[2]:
-            pulse_id = getattr(event, "pulse_id", None)
-            if not pulse_id or pulse_id in seen:
-                continue
-            seen.add(pulse_id)
-            start = self.pulse_target_onset.get(pulse_id, int(event.target_onset_sample_index))
-            end = start + self.pulse_waveform_size.get(pulse_id, int(event.rendered_sample_count))
-            lo, hi = max(start, block_start), min(end, block_end)
-            if lo < hi:
-                status_code = {"reserved": 1, "committed": 2,
-                               "cancelled": 3, "write_unknown": 4}[status]
-                ao_status = self.pulse_ao_status.get(pulse_id)
-                if ao_status is not None:
-                    rel_lo, rel_hi = lo - start, hi - start
-                    target_status = ao_status[rel_lo:rel_hi]
-                    if status_code == 1:
-                        target_status[target_status == 0] = 1
-                    elif status_code == 2:
-                        target_status[:] = 2
-                    elif status_code == 3:
-                        target_status[(target_status != 2) & (target_status != 4)] = 3
-                    else:
-                        target_status[(target_status != 2) & (target_status != 3)] = 4
-                    if np.all((ao_status == 2) | (ao_status == 3)):
-                        resolved_prefix = int(np.flatnonzero(ao_status == 3)[0]) \
-                            if np.any(ao_status == 3) else ao_status.size
-                        source_onset = self.pulse_source_onset[pulse_id]
-                        self.pulse_local_required_end[pulse_id] = min(
-                            self.pulse_plan_end[pulse_id], source_onset + resolved_prefix)
-                outcomes.append(PulseAoOutcome(
-                    pulse_id, int(entry[1]), lo, hi, status, reason,
-                    int(event.source_onset_sample_index), int(start),
-                    event.latest_sample_index, getattr(event, "controller_id", None)))
-        return tuple(outcomes)
-
-    def plan_outcomes(self, plans: tuple[SafetyAdmittedPulsePlan, ...],
-                      events: tuple[Any, ...], status: str, reason: str) -> tuple[PulseAoOutcome, ...]:
-        event_by_id = {getattr(event, "pulse_id", None): event for event in events}
-        outcomes: list[PulseAoOutcome] = []
-        for plan in plans:
-            event = event_by_id.get(plan.pulse_id)
-            size = int(plan.waveform_v.size)
-            if plan.pulse_id not in self.pulse_ao_status:
-                if len(self.pulse_ao_status) >= self.max_owned_blocks:
-                    raise RuntimeError("AO pulse outcome ledger reached its bounded capacity")
-                self.pulse_source_onset[plan.pulse_id] = int(plan.source_onset_sample_index)
-                self.pulse_target_onset[plan.pulse_id] = int(plan.target_onset_sample_index)
-                self.pulse_waveform_size[plan.pulse_id] = size
-                self.pulse_plan_end[plan.pulse_id] = int(plan.source_onset_sample_index) + size
-                self.pulse_local_required_end[plan.pulse_id] = int(plan.source_onset_sample_index) + size
-                self.pulse_local_accounted_until[plan.pulse_id] = int(plan.source_onset_sample_index)
-                self.pulse_ao_status[plan.pulse_id] = np.zeros(size, dtype=np.uint8)
-            if status == "cancelled":
-                self.pulse_ao_status[plan.pulse_id][:] = 3
-                self.pulse_local_required_end[plan.pulse_id] = int(plan.source_onset_sample_index)
-            outcomes.append(PulseAoOutcome(
-                plan.pulse_id, int(plan.generation), int(plan.target_onset_sample_index),
-                int(plan.target_onset_sample_index + size), status, reason,
-                int(plan.source_onset_sample_index), int(plan.target_onset_sample_index),
-                getattr(event, "latest_sample_index", plan.latest_sample_index),
-                getattr(event, "controller_id", None),
-            ))
-        return tuple(outcomes)
-
-    def mark_reserved(self, target: int, entry: tuple[np.ndarray, int, tuple[Any, ...]],
-                      chunk_size: int) -> tuple[PulseAoOutcome, ...]:
-        self.reserved_blocks[int(target)] = entry
-        return self.pulse_outcomes(target, entry, chunk_size, "reserved", "NI write reserved before I/O")
-
-    def mark_terminal(self, target: int, entry: tuple[np.ndarray, int, tuple[Any, ...]],
-                      chunk_size: int, status: str, reason: str = "") -> tuple[PulseAoOutcome, ...]:
-        if status != "committed":
-            self.reserved_blocks.pop(int(target), None)
-        return self.pulse_outcomes(target, entry, chunk_size, status, reason)
-
-    def release_reservation(self, target: int) -> None:
-        self.reserved_blocks.pop(int(target), None)
-
-    def acknowledge_local(self, pulse_id: str, accounted_until: int,
-                          finalized_end: int | None = None) -> None:
-        """Merge an idempotent cumulative source-accounting watermark."""
-        pulse_id = str(pulse_id)
-        if (pulse_id not in self.pulse_local_required_end
-                and len(self.pulse_local_required_end) >= self.max_owned_blocks):
-            raise RuntimeError("AO local-accounting ledger reached its bounded capacity")
-        if finalized_end is not None:
-            end = int(finalized_end)
-            self.pulse_local_finalized.add(pulse_id)
-            full_end = self.pulse_plan_end.get(
-                pulse_id, self.pulse_local_required_end.get(pulse_id, end))
-            self.pulse_local_required_end[pulse_id] = min(full_end, end)
-        acknowledged = max(self.pulse_local_accounted_until.get(pulse_id, -1), int(accounted_until))
-        required = self.pulse_local_required_end.get(pulse_id)
-        if required is not None:
-            acknowledged = min(acknowledged, required)
-        self.pulse_local_accounted_until[pulse_id] = acknowledged
-
-    def acknowledge_events(self, events: tuple[Any, ...]) -> None:
-        """Acknowledge source slices represented by an already-safety-processed submit."""
-        for event in events:
-            if not getattr(event, "pulse_id", None) or not event.rendered_sample_count:
-                continue
-            # ProcessingCore supplies the block's latest used index. This is a
-            # cumulative watermark; the admitted plan end caps it exactly.
-            through = (int(event.latest_sample_index) + 1 if event.latest_sample_index is not None
-                      else int(event.source_onset_sample_index) + int(event.rendered_sample_count))
-            required = self.pulse_local_required_end.get(event.pulse_id)
-            if required is not None:
-                through = min(through, required)
-            self.acknowledge_local(event.pulse_id, through)
-
-    def cancel_uncommitted_events(self, events: tuple[Any, ...]) -> None:
-        for event in events:
-            pulse_id = getattr(event, "pulse_id", None)
-            if not pulse_id or self.committed_pulse_samples.get(pulse_id, 0) > 0:
-                continue
-            if any(any(owned.pulse_id == pulse_id for owned in entry[2])
-                   for entry in self.reserved_blocks.values()):
-                continue
-            if any(any(owned.pulse_id == pulse_id for owned in entry[2])
-                   for entry in self.owned_blocks.values()):
-                continue
-            # Keep plan coordinates until generated output and source-local
-            # accounting both retire the pulse; cancellation alone is not a
-            # lifetime boundary for a multi-block admitted plan.
-
-    def retire_generated(self, generated_sample_count: int, chunk_size: int) -> None:
-        consumed_before = int(generated_sample_count) // int(chunk_size)
-        for target in tuple(self.owned_blocks):
-            owned_events = self.owned_blocks[target][2]
-            locally_complete = all(
-                event.pulse_id in self.pulse_local_required_end
-                and self.pulse_local_accounted_until.get(event.pulse_id, -1)
-                >= self.pulse_local_required_end[event.pulse_id]
-                for event in owned_events if getattr(event, "pulse_id", None)
-            )
-            if target < consumed_before and locally_complete:
-                self.owned_blocks.pop(target, None)
-        active_ids = {event.pulse_id for _, _, events in self.owned_blocks.values()
-                      for event in events if getattr(event, "pulse_id", None)}
-        active_ids.update(event.pulse_id for _, _, events in self.commands.values()
-                          for event in events if getattr(event, "pulse_id", None))
-        active_ids.update(event.pulse_id for _, _, events in self.reserved_blocks.values()
-                          for event in events if getattr(event, "pulse_id", None))
-        active_ids.update(pulse_id for pulse_id, required in self.pulse_local_required_end.items()
-                          if self.pulse_local_accounted_until.get(pulse_id, -1) < required)
-        active_ids.update(
-            pulse_id for pulse_id, status in self.pulse_ao_status.items()
-            if np.any((status == 0) | (status == 1) | (status == 4))
-        )
-        for pulse_id in tuple(self.pulse_local_required_end):
-            if pulse_id not in active_ids:
-                self.pulse_local_required_end.pop(pulse_id, None)
-                self.pulse_plan_end.pop(pulse_id, None)
-                self.pulse_local_accounted_until.pop(pulse_id, None)
-                self.pulse_source_onset.pop(pulse_id, None)
-                self.pulse_target_onset.pop(pulse_id, None)
-                self.pulse_waveform_size.pop(pulse_id, None)
-                self.pulse_ao_status.pop(pulse_id, None)
-                self.pulse_local_finalized.discard(pulse_id)
-
-    def submit(self, target: int, waveform: np.ndarray, generation: int,
-               events: tuple[Any, ...] = (), *, chunk_size: int | None = None,
-               pulse_plans: tuple[SafetyAdmittedPulsePlan, ...] = ()) -> None:
-        value = np.asarray(waveform, dtype=np.float64).copy()
-        events = tuple(event for event in events
-                       if event.status in {"rendered_for_ao", "committed_tail_rendered"}
-                       and event.rendered_sample_count > 0)
-        origin_event_by_id = {event.pulse_id: event for event in events}
-        existing = self.commands.get(target)
-        if existing is not None and existing[1] != generation and (
-                target in self.reserved_blocks or any(
-                    self.committed_pulse_samples.get(event.pulse_id, 0) > 0 for event in existing[2])):
-            # Never replace a staged old-generation tail after its pulse has
-            # started. Its complete safe plan owns these original AO samples.
-            return
-        self.commands[target] = (value, generation, tuple(events))
-        if pulse_plans and (chunk_size is None or chunk_size <= 0):
-            raise ValueError("chunk_size is required to stage complete pulse plans")
-        for plan in pulse_plans:
-            if (plan.pulse_id not in self.pulse_local_required_end
-                    and len(self.pulse_local_required_end) >= self.max_owned_blocks):
-                raise RuntimeError("AO local-accounting ledger reached its bounded capacity")
-            self.pulse_local_required_end[plan.pulse_id] = (
-                int(plan.source_onset_sample_index) + int(plan.waveform_v.size))
-            self.pulse_plan_end[plan.pulse_id] = self.pulse_local_required_end[plan.pulse_id]
-            self.pulse_source_onset[plan.pulse_id] = int(plan.source_onset_sample_index)
-            self.pulse_target_onset[plan.pulse_id] = int(plan.target_onset_sample_index)
-            self.pulse_waveform_size[plan.pulse_id] = int(plan.waveform_v.size)
-            if plan.pulse_id not in self.pulse_ao_status:
-                self.pulse_ao_status[plan.pulse_id] = np.zeros(plan.waveform_v.size, dtype=np.uint8)
-            cursor = 0
-            while cursor < plan.waveform_v.size:
-                absolute = plan.target_onset_sample_index + cursor
-                block, offset = divmod(absolute, int(chunk_size))
-                count_samples = min(int(chunk_size) - offset, plan.waveform_v.size - cursor)
-                old = self.commands.get(block)
-                if old is not None and old[1] != plan.generation and any(
-                        self.committed_pulse_samples.get(event.pulse_id, 0) > 0 for event in old[2]):
-                    cursor += count_samples
-                    continue
-                if old is None or old[1] != plan.generation:
-                    block_value = np.zeros(int(chunk_size), dtype=np.float64)
-                    block_events: tuple[Any, ...] = ()
-                else:
-                    block_value = old[0].copy()
-                    block_events = old[2]
-                block_value[offset:offset + count_samples] = plan.waveform_v[cursor:cursor + count_samples]
-                block_events = tuple(event for event in block_events if event.pulse_id != plan.pulse_id)
-                block_events += (PulseEvent(
-                    plan.pulse_id, plan.source_onset_sample_index,
-                    plan.source_onset_sample_index, plan.target_onset_sample_index,
-                    "rendered_for_ao", plan.generation, count_samples, plan.latest_sample_index,
-                    getattr(origin_event_by_id.get(plan.pulse_id), "controller_id", None),
-                ),)
-                self.commands[block] = (block_value, plan.generation, block_events)
-                cursor += count_samples
-
-    def switch(self, old_generation: int) -> tuple[list[tuple[int, tuple[np.ndarray, int, tuple[Any, ...]]]],
-                                                   list[tuple[int, tuple[np.ndarray, int, tuple[Any, ...]]]]]:
-        """Keep tails for pulses with AO committed samples at their original target indices."""
-        cancelled = []
-        preserved = []
-        for target, entry in tuple(self.commands.items()):
-            if entry[1] > old_generation:
-                continue
-            waveform, generation, events = entry
-            if target in self.reserved_blocks:
-                preserved.append((target, entry))
-                continue
-            keep_events = tuple(event for event in events
-                                if self.committed_pulse_samples.get(event.pulse_id, 0) > 0)
-            if keep_events:
-                self.commands[target] = (waveform, generation, keep_events)
-                preserved.append((target, self.commands[target]))
-            else:
-                self.commands.pop(target, None)
-                cancelled.append((target, entry))
-        return cancelled, preserved
-
-    def eligible(self, entry: tuple[np.ndarray, int, tuple[Any, ...]], generation: int,
-                 transition_pending: bool) -> bool:
-        if entry[1] == generation:
-            return True
-        return bool(transition_pending and entry[2] and all(
-            self.committed_pulse_samples.get(event.pulse_id, 0) > 0 for event in entry[2]
-        ))
-
-    def has_committed_pulse(self, events: tuple[Any, ...]) -> bool:
-        return any(self.committed_pulse_samples.get(event.pulse_id, 0) > 0 for event in events)
-
-    @staticmethod
-    def missing_refill_is_urgent(first_target: int, available_blocks: int,
-                                 generated_samples: int, chunk_size: int,
-                                 deadline_samples: int) -> bool:
-        """Whether the first unavailable target would cross the safe queue deadline.
-
-        A block's input is available only after its last sample has arrived and
-        processing has submitted its AO command. Do not write an irreversible
-        zero for a farther-future block just because the scheduler refills a
-        batch at the half-lead watermark.
-        """
-        queued_after_available = ((first_target + available_blocks) * chunk_size
-                                  - generated_samples)
-        return queued_after_available <= deadline_samples
-
-    def committed(self, events: tuple[Any, ...], sample_rate: int, *,
-                  target_block: int | None = None, chunk_size: int | None = None,
-                  committed_samples: int | None = None) -> None:
-        for event in events:
-            if event.rendered_sample_count:
-                count_samples = int(event.rendered_sample_count)
-                if target_block is not None and chunk_size is not None and committed_samples is not None:
-                    block_start = int(target_block) * int(chunk_size)
-                    block_end = block_start + min(int(chunk_size), max(0, int(committed_samples)))
-                    pulse_start = self.pulse_target_onset.get(
-                        event.pulse_id, int(event.target_onset_sample_index))
-                    pulse_end = pulse_start + self.pulse_waveform_size.get(
-                        event.pulse_id, count_samples)
-                    count_samples = max(0, min(block_end, pulse_end)
-                                        - max(block_start, pulse_start))
-                if count_samples <= 0:
-                    continue
-                self.pulse_source_onset.setdefault(
-                    event.pulse_id, int(event.source_onset_sample_index))
-                self.committed_pulse_samples[event.pulse_id] = (
-                    self.committed_pulse_samples.get(event.pulse_id, 0) + count_samples)
-                self.pulse_exclusive_ends[event.pulse_id] = (
-                    max(self.pulse_exclusive_ends.get(event.pulse_id, 0),
-                        event.target_onset_sample_index + self.pulse_waveform_size.get(
-                            event.pulse_id, round(5.0 * sample_rate / 1000.0))))
-                if event.pulse_id in self.pulse_local_finalized:
-                    onset = self.pulse_source_onset[event.pulse_id]
-                    full_end = self.pulse_plan_end.get(
-                        event.pulse_id, self.pulse_local_required_end.get(event.pulse_id, onset))
-                    committed_end = onset + self.committed_pulse_samples[event.pulse_id]
-                    self.pulse_local_required_end[event.pulse_id] = min(full_end, committed_end)
-
-
-@dataclass(frozen=True)
-class GeneratedAoBlock:
-    sample_index: int
-    waveform_v: np.ndarray
-    generation: int
-    stage: str
-
-
-class SimulatedAoScheduler:
-    """Deterministic AO clock and generation barrier shared by mock replay and benchmarks."""
-
-    def __init__(self, config: AppConfig, state: RuntimeState,
-                 recorder: Optional[H5Recorder] = None, commit_event: Any = None,
-                 ao_outcome: Any = None, pulse_outcome: Any = None) -> None:
-        self.config, self.state, self.recorder, self.commit_event = config, state, recorder, commit_event
-        self.ao_outcome = ao_outcome
-        self.pulse_outcome = pulse_outcome
-        self.lifecycle = AoCommandLifecycle()
-        self.commands = self.lifecycle.commands
-        self.lock = threading.RLock()
-        self._local_account_queue: queue.Queue[tuple[str, int, int | None]] = queue.Queue(maxsize=512)
-        self.generated_sample_count = 0
-        self._elapsed_samples = 0.0
-        self._next_write_block = config.ao_lead_chunks
-        self._committed_output: dict[int, tuple[np.ndarray, int, tuple[Any, ...], str]] = {}
-        self._generation = state.snapshot().generation
-        self.drain_barrier = AoDrainBarrier()
-        self.drain_barrier.last_zero_commit_end = config.ao_lead_samples
-        self._committed_pulse_samples = self.lifecycle.committed_pulse_samples
-        self._pulse_exclusive_ends = self.lifecycle.pulse_exclusive_ends
-        self.stats = {"submitted_blocks": 0, "committed_blocks": 0, "zero_substitutions": 0,
-                      "late_commands": 0, "rejected_stale": 0, "cancelled_blocks": 0,
-                      "rejected_fault": 0,
-                      "active_demand_misses": 0,
-                      "pulse_tail_misses": 0,
-                      "max_queue_depth": 0, "pulse_requests": 0, "pulse_committed_samples": 0,
-                      "reconciled_blocks": 0}
-
-    def submit(self, target_block: int, command: np.ndarray, generation: Optional[int] = None,
-               pulse_events: tuple[Any, ...] = (),
-               pulse_plans: tuple[SafetyAdmittedPulsePlan, ...] = ()) -> bool:
-        value = np.asarray(command, dtype=np.float64).reshape(-1)
-        if value.size != self.config.chunk_size:
-            raise ValueError(f"AO command has {value.size} samples; expected {self.config.chunk_size}")
-        current = self.state.snapshot()
-        generation = current.generation if generation is None else int(generation)
-        with self.lock:
-            self.stats["submitted_blocks"] += 1
-            self._drain_local_accounts_locked()
-            reserved_entry = self.lifecycle.reserved_blocks.get(int(target_block))
-            if reserved_entry is not None:
-                # A block reserved before NI I/O is immutable until its write
-                # resolves. A newer zero is acknowledged without replacing it.
-                if not np.any(value):
-                    return bool(generation != reserved_entry[1] or not current.armed
-                                or current.transition_pending or current.fault is not None)
-                return bool(np.array_equal(value, reserved_entry[0])
-                            and int(generation) == reserved_entry[1])
-            if not np.any(value) and int(target_block) in self.lifecycle.owned_blocks:
-                # A source-thread zero cannot rewrite an already committed
-                # pulse block; acknowledge it as a non-authorizing no-op.
-                owned_generation = self.lifecycle.owned_blocks[int(target_block)][1]
-                if (generation != owned_generation or not current.armed
-                        or current.transition_pending or current.fault is not None):
-                    return True
-            reconciled = self.lifecycle.reconcile_owned(target_block, value, pulse_events)
-            if reconciled is True:
-                self.stats["reconciled_blocks"] += 1
-                self.lifecycle.acknowledge_events(pulse_events)
-                self.lifecycle.retire_generated(self.generated_sample_count, self.config.chunk_size)
-                return True
-            if reconciled is False:
-                self.stats["late_commands"] += int(target_block < self._next_write_block)
-                return False
-            if current.fault is not None:
-                self.stats["rejected_fault"] += 1
-                self._cancel_submission(target_block, value, generation, pulse_events,
-                                        "fault rejected before AO reservation", pulse_plans)
-                record_sparse_ao_outcome(self.recorder, sample_index=target_block * self.config.chunk_size,
-                    generation=generation, stage="rejected", controller=current.controller,
-                    waveform=value, events=pulse_events, reason="latched fault rejected AO command")
-                if self.ao_outcome is not None:
-                    self.ao_outcome(generation, False, "latched fault rejected AO command")
-                return False
-            if generation != current.generation:
-                self.stats["rejected_stale"] += 1
-                self._cancel_submission(target_block, value, generation, pulse_events,
-                                        "stale generation rejected before AO reservation", pulse_plans)
-                record_sparse_ao_outcome(self.recorder, sample_index=target_block * self.config.chunk_size,
-                    generation=generation, stage="rejected", controller=current.controller,
-                    waveform=value, events=pulse_events, reason="stale generation rejected AO command")
-                return False
-            if target_block < self._next_write_block:
-                if (not np.any(value) and (not current.armed or current.transition_pending
-                                          or current.fault is not None)):
-                    return True
-                self.stats["late_commands"] += 1
-                self._cancel_submission(target_block, value, generation, pulse_events,
-                                        "target elapsed before AO reservation", pulse_plans)
-                record_sparse_ao_outcome(self.recorder, sample_index=target_block * self.config.chunk_size,
-                    generation=generation, stage="late", controller=current.controller,
-                    waveform=value, events=pulse_events, reason="target block already passed")
-                return False
-            self.lifecycle.submit(target_block, value, generation, pulse_events,
-                                  chunk_size=self.config.chunk_size, pulse_plans=pulse_plans)
-            self.lifecycle.acknowledge_events(pulse_events)
-            self.stats["pulse_requests"] += sum(event.status == "rendered_for_ao" for event in pulse_events)
-            self.stats["max_queue_depth"] = max(self.stats["max_queue_depth"], len(self.commands))
-            return True
-
-    def advance(self, *, service_refill: bool = True) -> GeneratedAoBlock:
-        """Commit and generate exactly one AO block, returning hardware-indexed output."""
-        with self.lock:
-            self._drain_local_accounts_locked()
-            chunk = self.config.chunk_size
-            sample = self.generated_sample_count
-            target = sample // chunk
-            snapshot = self.state.snapshot()
-            committed = self._committed_output.pop(target, None)
-            if committed is None:
-                output = np.zeros(chunk, dtype=np.float64)
-                stage = "initial_zero" if sample < self.config.ao_lead_samples else "zero_substituted"
-                generated_generation, events = snapshot.generation, ()
-                if stage == "zero_substituted":
-                    self.stats["zero_substitutions"] += 1
-                    if self.stats["active_demand_misses"] == 0:
-                        self.stats["active_demand_misses"] += 1
-                        self.state.fault("simulated AO host refill stalled past committed output")
-            else:
-                output, generation, events, stage = committed
-                generated_generation = generation
-            self.generated_sample_count += chunk
-            self.lifecycle.retire_generated(self.generated_sample_count, chunk)
-            if service_refill:
-                self._service_refill_locked()
-            if service_refill and self.drain_barrier.drained(snapshot.generation, self.generated_sample_count):
-                record_drain_ack(self.recorder, sample_index=self.generated_sample_count,
-                    generation=snapshot.generation, controller=snapshot.controller,
-                    end_sample=self.drain_barrier.end_sample)
-                self.state.acknowledge_drain(snapshot.generation)
-                self.drain_barrier.acknowledge()
-            return GeneratedAoBlock(sample, output.copy(), generated_generation, stage)
-
-    def enqueue_local_account(self, pulse_id: str, accounted_until: int,
-                              finalized_end: int | None = None) -> None:
-        try:
-            self._local_account_queue.put_nowait((str(pulse_id), int(accounted_until),
-                                                  None if finalized_end is None else int(finalized_end)))
-        except queue.Full:
-            self.state.fault("AO local-accounting acknowledgement queue overflow")
-
-    def _publish_pulse_outcomes(self, outcomes: tuple[PulseAoOutcome, ...]) -> None:
-        if self.pulse_outcome is not None:
-            for outcome in outcomes:
-                self.pulse_outcome(outcome)
-
-    def _cancel_submission(self, target: int, value: np.ndarray, generation: int,
-                           events: tuple[Any, ...], reason: str,
-                           plans: tuple[SafetyAdmittedPulsePlan, ...] = ()) -> None:
-        self._publish_pulse_outcomes(self.lifecycle.plan_outcomes(
-            plans, events, "cancelled", reason))
-        self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-            target, (value, int(generation), tuple(events)), self.config.chunk_size,
-            "cancelled", reason))
-
-    def _drain_local_accounts_locked(self) -> None:
-        while True:
-            try:
-                pulse_id, accounted_until, finalized_end = self._local_account_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.lifecycle.acknowledge_local(pulse_id, accounted_until, finalized_end)
-        self.lifecycle.retire_generated(self.generated_sample_count, self.config.chunk_size)
-
-    def _service_refill_locked(self) -> None:
-        """Perform one host-side refill after AO time has advanced."""
-        self._drain_local_accounts_locked()
-        chunk = self.config.chunk_size
-        snapshot = self.state.snapshot()
-        generated = self.generated_sample_count
-        if snapshot.generation != self._generation:
-            old = self._generation
-            self._generation = snapshot.generation
-            self.drain_barrier.begin(snapshot.generation, generated)
-            for pulse_id, committed in self._committed_pulse_samples.items():
-                if committed:
-                    self.drain_barrier.preserve_until(self._pulse_exclusive_ends[pulse_id])
-            cancelled, preserved = self.lifecycle.switch(old)
-            self.stats["cancelled_blocks"] += len(cancelled)
-            for _, (_, _, events) in preserved:
-                for event in events:
-                    self.drain_barrier.preserve_until(self._pulse_exclusive_ends[event.pulse_id])
-            if self.recorder is not None:
-                for stage, groups in (("cancelled", cancelled), ("tail_preserved", preserved)):
-                    for block, (waveform, _, events) in groups:
-                        record_sparse_ao_outcome(self.recorder, sample_index=block * chunk,
-                            generation=old, stage=stage, controller=snapshot.controller,
-                            waveform=waveform, events=events,
-                            reason="generation changed before AO write")
-            for block, entry in cancelled:
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    block, entry, chunk, "cancelled", "generation changed before AO reservation"))
-        if snapshot.fault is not None and self.commands:
-            pending_fault_commands = tuple(self.commands.items())
-            self.commands.clear()
-            self.stats["cancelled_blocks"] += len(pending_fault_commands)
-            for block, entry in pending_fault_commands:
-                if block < math.ceil(generated / chunk):
-                    self.stats["late_commands"] += 1
-                if self.lifecycle.has_committed_pulse(entry[2]):
-                    self.stats["pulse_tail_misses"] += 1
-                    for event in entry[2]:
-                        if self.recorder is not None:
-                            self.recorder.record_action_stage(
-                                sample_index=event.target_onset_sample_index,
-                                generation=event.generation, stage="tail_missed",
-                                controller=snapshot.controller, request_id=event.pulse_id,
-                                source_sample_index=event.source_onset_sample_index,
-                                latest_sample_index=event.latest_sample_index,
-                                target_sample_index=event.target_onset_sample_index,
-                                reason="latched fault cancelled a partly committed pulse tail")
-                if self.ao_outcome is not None:
-                    self.ao_outcome(entry[1], False, "latched fault cancelled pending AO command")
-                record_sparse_ao_outcome(self.recorder, sample_index=block * chunk,
-                    generation=entry[1], stage="cancelled", controller=snapshot.controller,
-                    waveform=entry[0], events=entry[2],
-                    reason="latched fault cancelled pending AO command")
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    block, entry, chunk, "cancelled", "latched fault before AO reservation"))
-        frontier = math.ceil(generated / chunk)
-        if self._next_write_block < frontier:
-            # A starved host cannot retroactively fill target blocks already
-            # generated as zeros. Retire those commands as late and continue
-            # from the current hardware sample frontier.
-            for block in tuple(self.commands):
-                if block < frontier:
-                    entry = self.commands.pop(block)
-                    self.stats["late_commands"] += 1
-                    missed_committed_tail = self.lifecycle.has_committed_pulse(entry[2])
-                    if missed_committed_tail:
-                        self.stats["pulse_tail_misses"] += 1
-                        self.state.fault("partly committed pulse tail missed its original AO samples")
-                        if self.recorder is not None:
-                            for event in entry[2]:
-                                if self.lifecycle.committed_pulse_samples.get(event.pulse_id, 0) > 0:
-                                    self.recorder.record_action_stage(
-                                        sample_index=event.target_onset_sample_index,
-                                        generation=event.generation, stage="tail_missed",
-                                        controller=snapshot.controller, request_id=event.pulse_id,
-                                        source_sample_index=event.source_onset_sample_index,
-                                        latest_sample_index=event.latest_sample_index,
-                                        target_sample_index=event.target_onset_sample_index,
-                                        reason="host stall elapsed the original target of a committed pulse tail")
-                    if self.ao_outcome is not None:
-                        self.ao_outcome(entry[1], False,
-                                        "target samples elapsed before the host scheduler serviced AO")
-                    record_sparse_ao_outcome(self.recorder, sample_index=block * chunk,
-                        generation=entry[1], stage="late", controller=snapshot.controller,
-                        waveform=entry[0], events=entry[2],
-                        reason="target samples elapsed before the host scheduler serviced AO")
-            self._next_write_block = frontier
-        queued = self._next_write_block * chunk - generated
-        deficit = max(0, math.ceil((self.config.ao_lead_samples - queued) / chunk))
-        if not deficit or queued > self.config.ao_deadline_samples:
-            if self.drain_barrier.drained(snapshot.generation, generated):
-                record_drain_ack(self.recorder, sample_index=generated,
-                    generation=snapshot.generation, controller=snapshot.controller,
-                    end_sample=self.drain_barrier.end_sample)
-                self.state.acknowledge_drain(snapshot.generation)
-                self.drain_barrier.acknowledge()
-            return
-
-        reservations = []
-        for block in range(self._next_write_block, self._next_write_block + deficit):
-            pending = self.commands.get(block)
-            if pending is None or not self.lifecycle.eligible(
-                    pending, snapshot.generation, snapshot.transition_pending):
-                break
-            self.commands.pop(block, None)
-            reservations.append((block, pending))
-        missing = deficit - len(reservations)
-        producer_running = (snapshot.mode == "closed-loop" and snapshot.acquiring
-                            and not snapshot.transition_pending and snapshot.fault is None)
-        urgent_missing = (missing > 0 and self.lifecycle.missing_refill_is_urgent(
-            self._next_write_block, len(reservations), generated, chunk,
-            self.config.ao_deadline_samples))
-        active_output = producer_running and snapshot.armed and snapshot.stim_mode != "off"
-        active_miss = urgent_missing and active_output
-        if active_miss:
-            self.stats["active_demand_misses"] += 1
-            self.state.fault("simulated AO active deadline missed; refill replaced with zeros")
-        defer_missing = missing > 0 and producer_running and not urgent_missing
-        if defer_missing:
-            # Commit only the contiguous submitted prefix. The next processing
-            # block can fill the horizon before it is urgent.
-            refill = reservations
-        else:
-            refill = reservations + [(block, None) for block in
-                                     range(self._next_write_block + len(reservations),
-                                           self._next_write_block + deficit)]
-
-        for block, pending in refill:
-            original_pending = pending
-            if self.state.snapshot().fault is not None:
-                if pending is not None:
-                    self.stats["cancelled_blocks"] += 1
-                    if self.ao_outcome is not None:
-                        self.ao_outcome(pending[1], False, "latched fault cancelled pending AO command")
-                command = np.zeros(chunk, dtype=np.float64)
-                generation, events, action_stage = snapshot.generation, (), "zero_substituted"
-                self.stats["zero_substitutions"] += 1
-                pending = None
-            elif pending is not None and not active_miss:
-                command, generation, events = pending
-                action_stage = "tail_preserved" if generation != snapshot.generation else "ao_committed"
-            elif pending is not None:
-                _, generation, events = pending
-                command = np.zeros(chunk, dtype=np.float64)
-                action_stage = "zero_substituted"
-            else:
-                command = np.zeros(chunk, dtype=np.float64)
-                generation, events, action_stage = snapshot.generation, (), "zero_substituted"
-                if not active_miss:
-                    self.stats["zero_substitutions"] += 1
-            self._committed_output[block] = (command.copy(), generation, tuple(events), action_stage)
-            self.drain_barrier.committed(block * chunk, [command], chunk)
-            self._next_write_block += 1
-            self.stats["committed_blocks"] += 1
-            if action_stage != "zero_substituted":
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    block, original_pending, chunk, "reserved", "simulated AO reservation"))
-                self.lifecycle.committed(events, self.config.sample_rate)
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    block, original_pending, chunk, "committed", "simulated AO block committed"))
-                if any(getattr(event, "pulse_id", None) for event in events):
-                    self.lifecycle.record_owned(block, command, generation, events)
-            for event in events if action_stage != "zero_substituted" else ():
-                if event.rendered_sample_count:
-                    self.stats["pulse_committed_samples"] += event.rendered_sample_count
-                    self.drain_barrier.preserve_until(self._pulse_exclusive_ends[event.pulse_id])
-                    if self.commit_event is not None and self.pulse_outcome is None:
-                        self.commit_event(event.pulse_id, event.rendered_sample_count)
-            if self.ao_outcome is not None:
-                self.ao_outcome(generation, action_stage in {"ao_committed", "tail_preserved"}, action_stage)
-            if action_stage != "zero_substituted":
-                record_sparse_ao_outcome(self.recorder, sample_index=block * chunk,
-                    generation=generation, stage=action_stage, controller=snapshot.controller,
-                    waveform=command, events=events, reason="simulated AO write committed")
-            elif active_miss or self.state.snapshot().fault is not None:
-                original_events = original_pending[2] if original_pending is not None else ()
-                original_waveform = original_pending[0] if original_pending is not None else None
-                terminal_stage = ("zero_substituted" if active_miss else
-                                  "cancelled" if original_pending is not None else "zero_substituted")
-                record_sparse_ao_outcome(self.recorder, sample_index=block * chunk,
-                    generation=generation, stage=terminal_stage, controller=snapshot.controller,
-                    waveform=original_waveform, events=original_events,
-                    reason="faulted AO refill committed as safe zero",
-                    confirmed_zero_sample_count=(chunk if terminal_stage == "zero_substituted" else 0))
-                if original_pending is not None:
-                    self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                        block, original_pending, chunk, "cancelled", "AO block replaced with safe zero"))
-        if self.drain_barrier.drained(snapshot.generation, generated):
-            record_drain_ack(self.recorder, sample_index=generated,
-                generation=snapshot.generation, controller=snapshot.controller,
-                end_sample=self.drain_barrier.end_sample)
-            self.state.acknowledge_drain(snapshot.generation)
-            self.drain_barrier.acknowledge()
-    def advance_elapsed(self, elapsed_seconds: float) -> tuple[GeneratedAoBlock, ...]:
-        """Consume elapsed AO time first, then service the host writer once.
-
-        This models an OS-stalled AO host: it cannot perform historical refills
-        during a period in which it was not scheduled. The hardware sample clock
-        still consumes only blocks that were committed before the stall.
-        """
-        if not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
-            raise ValueError("elapsed_seconds must be finite and non-negative")
-        with self.lock:
-            self._elapsed_samples += elapsed_seconds * self.config.sample_rate
-            block_count = int(self._elapsed_samples // self.config.chunk_size)
-            self._elapsed_samples -= block_count * self.config.chunk_size
-        generated = tuple(self.advance(service_refill=False) for _ in range(block_count))
-        with self.lock:
-            self._service_refill_locked()
-        return generated
-
-    def stats_snapshot(self) -> dict[str, Any]:
-        return {**self.stats, "queue_depth": len(self.commands),
-                "generated_sample_count": self.generated_sample_count,
-                "barrier_generation": self.drain_barrier.pending_generation,
-                "barrier_end_sample": self.drain_barrier.end_sample}
-
-
-class ScheduledAo:
-    """Sole owner of a non-regenerating AO task with proactive safe refills."""
-
-    def __init__(self, config: AppConfig, state: RuntimeState, trigger_terminal: str,
-                 recorder: Optional[H5Recorder] = None, commit_event: Any = None,
-                 ao_outcome: Any = None, pulse_outcome: Any = None) -> None:
-        self.config = config
-        self.state = state
-        self.trigger_terminal = trigger_terminal
-        self.recorder = recorder
-        self.commit_event = commit_event
-        self.ao_outcome = ao_outcome
-        self.pulse_outcome = pulse_outcome
-        self.lifecycle = AoCommandLifecycle()
-        self.commands = self.lifecycle.commands
-        self.command_lock = threading.Lock()
-        self._local_account_queue: queue.Queue[tuple[str, int, int | None]] = queue.Queue(maxsize=512)
-        self.ready = threading.Event()
-        self.clock_started = threading.Event()
-        self.stop_requested = threading.Event()
-        self.force_safe = threading.Event()
-        self.error: Optional[Exception] = None
-        self.stats = AoScheduleStats()
-        self._next_block = 0
-        self._last_generated_sample_count = 0
-        self._observed_generation = 0
-        self.drain_barrier = AoDrainBarrier()
-        self._committed_pulse_samples = self.lifecycle.committed_pulse_samples
-        self._pulse_exclusive_ends = self.lifecycle.pulse_exclusive_ends
-        self.thread = threading.Thread(target=self._run, name="ao-writer", daemon=True)
-
-    def start(self) -> None:
-        self.thread.start()
-        if not self.ready.wait(10.0):
-            raise RuntimeError("AO scheduler did not become ready")
-        if self.error:
-            raise RuntimeError(f"AO scheduler setup failed: {self.error}") from self.error
-
-    def notify_clock_started(self) -> None:
-        self.clock_started.set()
-
-    def submit(self, target_block: int, command: np.ndarray, generation: Optional[int] = None,
-               pulse_events: tuple[Any, ...] = (),
-               pulse_plans: tuple[SafetyAdmittedPulsePlan, ...] = ()) -> bool:
-        value = np.asarray(command, dtype=np.float64).reshape(-1)
-        if value.size != self.config.chunk_size:
-            raise ValueError(f"AO command has {value.size} samples; expected {self.config.chunk_size}")
-        with self.command_lock:
-            generation = self.state.snapshot().generation if generation is None else int(generation)
-            late = target_block < self._next_block
-            snapshot = self.state.snapshot()
-            self._drain_local_accounts_locked()
-            reserved_entry = self.lifecycle.reserved_blocks.get(int(target_block))
-            if reserved_entry is not None:
-                if not np.any(value):
-                    return bool(generation != reserved_entry[1] or not snapshot.armed
-                                or snapshot.transition_pending or snapshot.fault is not None)
-                return bool(np.array_equal(value, reserved_entry[0])
-                            and int(generation) == reserved_entry[1])
-            if not np.any(value) and int(target_block) in self.lifecycle.owned_blocks:
-                owned_generation = self.lifecycle.owned_blocks[int(target_block)][1]
-                if (generation != owned_generation or not snapshot.armed
-                        or snapshot.transition_pending or snapshot.fault is not None):
-                    self.stats.submitted(False)
-                    return True
-            reconciled = self.lifecycle.reconcile_owned(target_block, value, pulse_events)
-            if reconciled is True:
-                self.stats.submitted(False)
-                with self.stats.lock:
-                    self.stats.reconciled_blocks += 1
-                self.lifecycle.acknowledge_events(pulse_events)
-                self.lifecycle.retire_generated(self._last_generated_sample_count, self.config.chunk_size)
-                return True
-            if reconciled is False:
-                self.stats.submitted(late)
-                return False
-            if late and not np.any(value) and (not snapshot.armed or snapshot.transition_pending
-                                              or snapshot.fault is not None):
-                self.stats.submitted(False)
-                return True
-            self.stats.submitted(late)
-            if snapshot.fault is not None:
-                self.stats.fault_rejected()
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    target_block, (value, generation, tuple(pulse_events)), self.config.chunk_size,
-                    "cancelled", "fault rejected before AO reservation"))
-                self._publish_pulse_outcomes(self.lifecycle.plan_outcomes(
-                    pulse_plans, pulse_events, "cancelled", "fault rejected before AO reservation"))
-                record_sparse_ao_outcome(self.recorder, sample_index=target_block * self.config.chunk_size,
-                    generation=generation, stage="rejected", controller=snapshot.controller,
-                    waveform=value, events=pulse_events, reason="latched fault rejected AO command")
-                if self.ao_outcome is not None:
-                    self.ao_outcome(generation, False, "latched fault rejected AO command")
-                return False
-            if not late and not self.force_safe.is_set() and generation == snapshot.generation:
-                self.lifecycle.submit(target_block, value, generation, pulse_events,
-                                      chunk_size=self.config.chunk_size, pulse_plans=pulse_plans)
-                self.lifecycle.acknowledge_events(pulse_events)
-                return True
-            record_sparse_ao_outcome(self.recorder, sample_index=target_block * self.config.chunk_size,
-                generation=generation, stage="late" if late else "rejected",
-                controller=snapshot.controller, waveform=value, events=pulse_events,
-                reason="AO target elapsed, generation changed, or scheduler is forced safe")
-            self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                target_block, (value, generation, tuple(pulse_events)), self.config.chunk_size,
-                "cancelled", "submission rejected before AO reservation"))
-            self._publish_pulse_outcomes(self.lifecycle.plan_outcomes(
-                pulse_plans, pulse_events, "cancelled", "submission rejected before AO reservation"))
-            return False
-
-    def enqueue_local_account(self, pulse_id: str, accounted_until: int,
-                              finalized_end: int | None = None) -> None:
-        try:
-            self._local_account_queue.put_nowait((str(pulse_id), int(accounted_until),
-                                                  None if finalized_end is None else int(finalized_end)))
-        except queue.Full:
-            self.state.fault("AO local-accounting acknowledgement queue overflow")
-
-    def _publish_pulse_outcomes(self, outcomes: tuple[PulseAoOutcome, ...]) -> None:
-        if self.pulse_outcome is not None:
-            for outcome in outcomes:
-                self.pulse_outcome(outcome)
-
-    def _drain_local_accounts_locked(self) -> None:
-        while True:
-            try:
-                pulse_id, accounted_until, finalized_end = self._local_account_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.lifecycle.acknowledge_local(pulse_id, accounted_until, finalized_end)
-        self.lifecycle.retire_generated(self._last_generated_sample_count, self.config.chunk_size)
-
-    def request_safe_zero(self) -> None:
-        self.force_safe.set()
-        with self.command_lock:
-            cancelled = tuple((target, entry) for target, entry in self.commands.items()
-                              if target not in self.lifecycle.reserved_blocks)
-            for target, _ in cancelled:
-                self.commands.pop(target, None)
-        for target, entry in cancelled:
-            self.stats.cancelled()
-            self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                target, entry, self.config.chunk_size, "cancelled",
-                "safe-zero request cancelled before reservation"))
-            record_sparse_ao_outcome(self.recorder, sample_index=target * self.config.chunk_size,
-                generation=entry[1], stage="cancelled", controller=self.state.snapshot().controller,
-                waveform=entry[0], events=entry[2],
-                reason="latched fault or stop cancelled pending AO command")
-            if self.ao_outcome is not None:
-                self.ao_outcome(entry[1], False, "latched fault or stop cancelled pending AO command")
-
-    def stop(self) -> None:
-        self.request_safe_zero()
-        self.stop_requested.set()
-        self.clock_started.set()
-        self.thread.join(5.0)
-        if self.thread.is_alive():
-            message = "AO writer did not stop within 5 seconds; waiting before final outcome drain"
-            LOG.critical(message)
-            self.state.fault(message)
-            self.request_safe_zero()
-            # Keep ownership and the recorder with this thread until its last
-            # possible write/outcome has resolved.
-            self.thread.join()
-        self._force_zero()
-
-    def _take(self, target: int) -> Optional[np.ndarray]:
-        if self.force_safe.is_set():
-            return None
-        with self.command_lock:
-            return self.commands.pop(target, None)
-
-    def _take_contiguous(self, first_target: int, maximum: int, generation: int) -> list[tuple[int, np.ndarray, int, tuple[Any, ...]]]:
-        """Reserve current-generation commands without removing them before write success."""
-        if self.force_safe.is_set():
-            return []
-        with self.command_lock:
-            blocks: list[tuple[int, np.ndarray, int, tuple[Any, ...]]] = []
-            for target in range(first_target, first_target + maximum):
-                entry = self.commands.get(target)
-                if entry is None:
-                    break
-                if not self.lifecycle.eligible(entry, generation, self.state.snapshot().transition_pending):
-                    break
-                self.lifecycle.mark_reserved(target, entry, self.config.chunk_size)
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    target, entry, self.config.chunk_size, "reserved",
-                    "NI write reserved before driver call"))
-                blocks.append((target, entry[0], entry[1], entry[2]))
-            return blocks
-
-    def _discard_committed_commands(self) -> None:
-        """Remove commands whose output positions were already committed."""
-        with self.command_lock:
-            stale = [target for target in self.commands if target < self._next_block]
-            for target in stale:
-                self.commands.pop(target, None)
-
-    def _settle_reserved_write(self, reserved: list[tuple[int, np.ndarray, int, tuple[Any, ...]]],
-                               first_target: int, chunk: int, written_samples: int,
-                               *, unknown_reason: str | None = None) -> None:
-        """Apply exact scheduler outcomes for the accepted prefix of one NI write."""
-        for target, block, generation, events in reserved:
-            block_start = int(target) * int(chunk)
-            offset = (int(target) - int(first_target)) * int(chunk)
-            committed_in_block = min(int(chunk), max(0, int(written_samples) - offset))
-            entry = self.lifecycle.reserved_blocks.get(target, (block, generation, events))
-            if committed_in_block:
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    target, entry, chunk, "committed", "NI writer accepted this sample prefix",
-                    sample_start=block_start, sample_end=block_start + committed_in_block))
-                self.lifecycle.committed(events, self.config.sample_rate,
-                    target_block=target, chunk_size=chunk, committed_samples=committed_in_block)
-                pulse_count = 0
-                for event in events:
-                    if not getattr(event, "pulse_id", None):
-                        continue
-                    start = self.lifecycle.pulse_target_onset.get(
-                        event.pulse_id, int(event.target_onset_sample_index))
-                    end = start + self.lifecycle.pulse_waveform_size.get(
-                        event.pulse_id, int(event.rendered_sample_count))
-                    pulse_count += max(0, min(block_start + committed_in_block, end)
-                                       - max(block_start, start))
-                with self.stats.lock:
-                    self.stats.pulse_committed_samples += pulse_count
-                if committed_in_block == chunk:
-                    self.lifecycle.record_owned(target, block, generation, events)
-            if committed_in_block < chunk and unknown_reason is not None:
-                self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                    target, entry, chunk, "write_unknown", unknown_reason,
-                    sample_start=block_start + committed_in_block,
-                    sample_end=block_start + chunk))
-            self.lifecycle.release_reservation(target)
-            if self.commit_event is not None and self.pulse_outcome is None and committed_in_block:
-                for event in events:
-                    if getattr(event, "pulse_id", None):
-                        start = self.lifecycle.pulse_target_onset.get(
-                            event.pulse_id, int(event.target_onset_sample_index))
-                        end = start + self.lifecycle.pulse_waveform_size.get(
-                            event.pulse_id, int(event.rendered_sample_count))
-                        count_samples = max(0, min(block_start + committed_in_block, end)
-                                            - max(block_start, start))
-                        if count_samples:
-                            self.commit_event(event.pulse_id, count_samples)
-
-    @staticmethod
-    def _reported_written_count(error: BaseException, submitted: int) -> int | None:
-        value = getattr(error, "samps_per_chan_written", None)
-        if isinstance(value, bool) or value is None:
-            return None
-        try:
-            count_samples = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return count_samples if 0 <= count_samples <= submitted else None
-
-    def _run(self) -> None:
-        chunk = self.config.chunk_size
-        lead_samples = self.config.ao_lead_samples
-        deadline_samples = self.config.ao_deadline_samples
-        last_loop_ns = time.perf_counter_ns()
-        try:
-            with nidaqmx.Task("echo-chamber-ao") as task:
-                task.ao_channels.add_ao_voltage_chan(
-                    self.config.physical_ao_channel,
-                    min_val=-self.config.safety.max_command_v,
-                    max_val=self.config.safety.max_command_v,
-                )
-                task.timing.cfg_samp_clk_timing(
-                    self.config.sample_rate,
-                    source=f"/{self.config.device}/ai/SampleClock",
-                    sample_mode=AcquisitionType.CONTINUOUS,
-                    samps_per_chan=lead_samples * 2,
-                )
-                task.out_stream.regen_mode = RegenerationMode.DONT_ALLOW_REGENERATION
-                # ``OutStream`` exposes the output-buffer setting as a
-                # property in nidaqmx-python; it has no cfg_output_buffer()
-                # method.
-                task.out_stream.output_buf_size = lead_samples * 2
-                task.triggers.start_trigger.cfg_dig_edge_start_trig(self.trigger_terminal)
-                writer = AnalogSingleChannelWriter(task.out_stream, auto_start=False)
-                initial_written = writer.write_many_sample(
-                    np.zeros(lead_samples, dtype=np.float64), timeout=5.0)
-                if (isinstance(initial_written, (bool, np.bool_))
-                        or not isinstance(initial_written, (int, np.integer))
-                        or int(initial_written) != lead_samples):
-                    raise RuntimeError(
-                        f"NI initial-zero write accepted {initial_written!r} of {lead_samples} samples")
-                self._next_block = self.config.ao_lead_chunks
-                task.start()
-                self.ready.set()
-                self.clock_started.wait()
-
-                while not self.stop_requested.is_set():
-                    now_ns = time.perf_counter_ns()
-                    pause_ms = (now_ns - last_loop_ns) / 1e6
-                    last_loop_ns = now_ns
-                    generated = int(task.out_stream.total_samp_per_chan_generated)
-                    self._last_generated_sample_count = generated
-                    with self.command_lock:
-                        self._drain_local_accounts_locked()
-                    snapshot = self.state.snapshot()
-                    if snapshot.fault is not None and not self.force_safe.is_set():
-                        # A latched fault is stronger than a recoverable mode
-                        # transition: discard all not-yet-written commands,
-                        # including whole-pulse plans and preserved tails.
-                        self.request_safe_zero()
-                    if snapshot.generation != self._observed_generation:
-                        old_generation = self._observed_generation
-                        self._observed_generation = snapshot.generation
-                        self.drain_barrier.begin(snapshot.generation, generated)
-                        for pulse_id, committed in self._committed_pulse_samples.items():
-                            if committed:
-                                self.drain_barrier.preserve_until(self._pulse_exclusive_ends[pulse_id])
-                        with self.command_lock:
-                            cancelled, preserved = self.lifecycle.switch(old_generation)
-                        for target_block, entry in cancelled:
-                            self._publish_pulse_outcomes(self.lifecycle.pulse_outcomes(
-                                target_block, entry, chunk, "cancelled",
-                                "generation changed before NI reservation"))
-                        for _, (_, _, events) in preserved:
-                            for event in events:
-                                self.drain_barrier.preserve_until(self._pulse_exclusive_ends[event.pulse_id])
-                        if self.recorder is not None:
-                            for stage, groups in (("cancelled", cancelled), ("tail_preserved", preserved)):
-                                for target_block, (waveform, _, events) in groups:
-                                    record_sparse_ao_outcome(self.recorder,
-                                        sample_index=target_block * chunk, generation=old_generation,
-                                        stage=stage, controller=snapshot.controller, waveform=waveform,
-                                        events=events, reason="generation transition before AO output")
-                    queued = self._next_block * chunk - generated
-                    deficit_blocks = max(0, math.ceil((lead_samples - queued) / chunk))
-                    if deficit_blocks and (queued <= deadline_samples or self.force_safe.is_set()):
-                        first_target = self._next_block
-                        reserved = self._take_contiguous(first_target, deficit_blocks, snapshot.generation)
-                        refill = [value for _, value, _, _ in reserved]
-                        latest_state = self.state.snapshot()
-                        active_output = (
-                            not self.force_safe.is_set()
-                            and latest_state.generation == snapshot.generation
-                            and not latest_state.transition_pending
-                            and latest_state.acquiring
-                            and latest_state.mode == "closed-loop"
-                            and latest_state.armed
-                            and latest_state.stim_mode != "off"
-                        )
-                        missing_count = deficit_blocks - len(refill)
-                        zero_count = missing_count
-                        urgent_missing = (
-                            missing_count > 0
-                            and active_output
-                            and self.lifecycle.missing_refill_is_urgent(
-                                first_target, len(reserved), generated, chunk, deadline_samples)
-                        )
-                        active_miss = urgent_missing and active_output
-                        defer_missing = missing_count > 0 and active_output and not urgent_missing
-                        if zero_count and not defer_missing:
-                            # This is the a215905 policy for open-loop and
-                            # disarmed operation: complete the refill now with
-                            # explicit safe zeros. Armed output keeps the newer
-                            # pulse-suffix guard until its true deadline.
-                            refill.extend(np.zeros(chunk, dtype=np.float64) for _ in range(zero_count))
-                        elif defer_missing:
-                            zero_count = 0
-
-                        if refill:
-                            zeroed_reserved: list[tuple[int, np.ndarray, int, tuple[Any, ...]]] = []
-                            fault_before_write = self.state.snapshot().fault is not None
-                            if active_miss or fault_before_write:
-                                # Once an active command misses its deadline,
-                                # the complete refill and every future command
-                                # are forced safe before the fault is published.
-                                self.request_safe_zero()
-                                refill = [np.zeros_like(block) for block in refill]
-                                zero_count = len(refill)
-                                zeroed_reserved = reserved
-                                for target_block, _, _, _ in zeroed_reserved:
-                                    entry = self.lifecycle.reserved_blocks.get(target_block)
-                                    if entry is not None:
-                                        self._publish_pulse_outcomes(self.lifecycle.mark_terminal(
-                                            target_block, entry, chunk, "cancelled",
-                                            "reserved pulse range replaced with safe zeros"))
-                                reserved = []
-                            write_started = time.perf_counter_ns()
-                            waveform = np.concatenate(refill)
-                            total_samples = waveform.size
-                            try:
-                                written_value = writer.write_many_sample(waveform, timeout=0.5)
-                            except Exception as write_error:
-                                reported = self._reported_written_count(write_error, total_samples)
-                                if reported is None:
-                                    reported = 0
-                                self._settle_reserved_write(
-                                    reserved, first_target, chunk, reported,
-                                    unknown_reason=(f"NI write failed; remainder state unknown: "
-                                                    f"{type(write_error).__name__}"),
-                                )
-                                if reported:
-                                    written_prefix = waveform[:reported]
-                                    self.drain_barrier.committed_samples(first_target * chunk, written_prefix)
-                                raise
-                            if (isinstance(written_value, (bool, np.bool_))
-                                    or not isinstance(written_value, (int, np.integer))):
-                                written_count = -1
-                            else:
-                                written_count = int(written_value)
-                            if written_count < 0 or written_count > total_samples:
-                                written_count = 0
-                            if written_count != total_samples:
-                                # Partial/ambiguous write results never report
-                                # a full-block zero extent to the sparse recorder.
-                                self._settle_reserved_write(
-                                    reserved, first_target, chunk, written_count,
-                                    unknown_reason="NI writer returned a short sample count; remainder state unknown",
-                                )
-                                if written_count:
-                                    written_prefix = waveform[:written_count]
-                                    self.drain_barrier.committed_samples(first_target * chunk, written_prefix)
-                                self.state.fault(
-                                    f"NI writer accepted {written_count} of {total_samples} requested samples")
-                                raise RuntimeError(
-                                    f"NI writer accepted {written_count} of {total_samples} requested samples")
-                            write_ms = (time.perf_counter_ns() - write_started) / 1e6
-                            self.drain_barrier.committed_samples(
-                                first_target * chunk, waveform)
-                            self._settle_reserved_write(reserved, first_target, chunk, total_samples)
-                            for _, _, _, events in reserved:
-                                for event in events:
-                                    if event.rendered_sample_count:
-                                        self.drain_barrier.preserve_until(
-                                            self._pulse_exclusive_ends[event.pulse_id])
-                            with self.command_lock:
-                                for target, block, _, _ in reserved:
-                                    current = self.commands.get(target)
-                                    if current is not None and current[0] is block:
-                                        self.commands.pop(target, None)
-                                    self.lifecycle.reserved_blocks.pop(target, None)
-                            if self.recorder is not None:
-                                for offset, block in enumerate(refill):
-                                    target = first_target + offset
-                                    if not active_miss and not fault_before_write and offset < len(reserved):
-                                        _, command, stage_generation, events = reserved[offset]
-                                        record_sparse_ao_outcome(self.recorder, sample_index=target * chunk,
-                                            generation=stage_generation, stage="ao_committed",
-                                            controller=snapshot.controller, waveform=command, events=events,
-                                            reason="NI writer accepted AO samples")
-                                    elif active_miss or fault_before_write:
-                                        # This branch is reached only after the
-                                        # full concatenated refill was accepted;
-                                        # the source above replaced every block
-                                        # with exact zero arrays before writing.
-                                        rejected = (zeroed_reserved[offset]
-                                                    if offset < len(zeroed_reserved) else None)
-                                        # Reserved pulse IDs were already
-                                        # finalized as cancelled by
-                                        # request_safe_zero. Record the block
-                                        # substitution without duplicating a
-                                        # second pulse terminal state.
-                                        events = ()
-                                        command = None
-                                        record_sparse_ao_outcome(self.recorder, sample_index=target * chunk,
-                                            generation=rejected[2] if rejected is not None else snapshot.generation,
-                                            stage="zero_substituted", controller=snapshot.controller,
-                                            waveform=command, events=events,
-                                            reason="faulted refill was written as safe zero",
-                                            confirmed_zero_sample_count=chunk)
-                            if self.ao_outcome is not None:
-                                for offset in range(len(refill)):
-                                    submitted = not active_miss and not fault_before_write and offset < len(reserved)
-                                    if (active_miss or fault_before_write) and offset < len(zeroed_reserved):
-                                        # request_safe_zero already delivered the
-                                        # rejection for this reserved command.
-                                        continue
-                                    generation = reserved[offset][2] if submitted else snapshot.generation
-                                    self.ao_outcome(generation, submitted,
-                                                    "AO writer accepted command" if submitted else
-                                                    ("latched fault cancelled reserved AO command"
-                                                     if fault_before_write else "zero substituted"))
-                            self._next_block += len(refill)
-                            self._discard_committed_commands()
-                            self.stats.refill(queued, zero_count, write_ms, pause_ms)
-                            if zero_count:
-                                LOG.warning(
-                                    "AO deadline substituted %d safe block(s), first target=%d, queued=%d samples",
-                                    zero_count, first_target, queued,
-                                )
-                            if active_miss:
-                                self.state.fault(
-                                    "AO command missed its derived half-lead deadline; safe zeros were written"
-                                )
-                            if self.drain_barrier.drained(snapshot.generation, generated):
-                                record_drain_ack(self.recorder, sample_index=generated,
-                                    generation=snapshot.generation, controller=snapshot.controller,
-                                    end_sample=self.drain_barrier.end_sample)
-                                self.state.acknowledge_drain(snapshot.generation)
-                                self.drain_barrier.acknowledge()
-                    time.sleep(min(0.001, chunk / self.config.sample_rate / 8))
-        except Exception as exc:
-            self.error = exc
-            LOG.error("AO scheduler failed: %s\n%s", exc, traceback.format_exc())
-            self.state.fault(f"AO scheduler failure: {type(exc).__name__}: {exc}")
-        finally:
-            self.ready.set()
-
-    def _force_zero(self) -> None:
-        try:
-            with nidaqmx.Task("echo-chamber-ao-zero") as task:
-                task.ao_channels.add_ao_voltage_chan(
-                    self.config.physical_ao_channel,
-                    min_val=-self.config.safety.max_command_v,
-                    max_val=self.config.safety.max_command_v,
-                )
-                task.write(0.0, auto_start=True)
-        except Exception:
-            LOG.exception("Could not explicitly return AO to zero")
-
-
 @dataclass(frozen=True)
 class InputBatch:
     sample_index: int
@@ -4491,8 +3013,11 @@ class FinitePulseAo:
         task.ao_channels.add_ao_voltage_chan(
             self.config.physical_ao_channel, min_val=-limit, max_val=limit)
 
+    def _open_task(self, name):
+        return nidaqmx.Task(name)
+
     def _zero(self):
-        with nidaqmx.Task("echo-chamber-ao-idle") as task:
+        with self._open_task("echo-chamber-ao-idle") as task:
             self._channel(task)
             task.write(0.0, auto_start=True)
 
@@ -4512,7 +3037,11 @@ class FinitePulseAo:
         begin = time.perf_counter_ns()
         if writer.write_many_sample(waveform, timeout=0.1) != waveform.size:
             raise RuntimeError("NI accepted only part of the finite pulse")
-        return begin, time.perf_counter_ns()
+        end = time.perf_counter_ns()
+        # Commit explicitly so Stop can return to the prepared state.
+        # This reserves the task without generating output.
+        task.control(TaskMode.TASK_COMMIT)
+        return begin, end, time.perf_counter_ns()
 
     def _prepare_waveform(self, snapshot):
         key = snapshot.waveform_key
@@ -4529,12 +3058,8 @@ class FinitePulseAo:
         size = max(1, round(duration_ms * self.config.sample_rate / 1000))
         samples = np.full(size, amplitude if polarity == "active_high" else -amplitude)
         with contextlib.ExitStack() as stack:
-            task = stack.enter_context(nidaqmx.Task("echo-chamber-ao-pulse"))
-            begin, end = self._load_waveform(task, samples)
-            # Commit explicitly so Stop can return to the prepared state.
-            # This reserves the task without generating output.
-            task.control(TaskMode.TASK_COMMIT)
-            committed = time.perf_counter_ns()
+            task = stack.enter_context(self._open_task("echo-chamber-ao-pulse"))
+            begin, end, committed = self._load_waveform(task, samples)
             self._cached_task = stack.pop_all()
             self._cached_handle = task
             self._cached_key = key
@@ -4675,6 +3200,48 @@ class FinitePulseAo:
             LOG.exception("Could not close preloaded AO task at shutdown")
 
 
+class _SimulatedNiTask:
+    """Stands in for one NI AO task: start() plays the loaded pulse for its real duration."""
+
+    def __init__(self, sample_rate: int) -> None:
+        self.sample_rate = sample_rate
+        self.samples = 0
+        self._done_at = 0.0
+
+    def __enter__(self) -> "_SimulatedNiTask":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        return None
+
+    def write(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def start(self) -> None:
+        self._done_at = time.monotonic() + self.samples / self.sample_rate
+
+    def is_task_done(self) -> bool:
+        return time.monotonic() >= self._done_at
+
+    def stop(self) -> None:
+        self._done_at = 0.0
+
+
+class SimulatedFinitePulseAo(FinitePulseAo):
+    """Replay output: the production finite-pulse worker with the NI calls simulated."""
+
+    def _open_task(self, name):
+        return _SimulatedNiTask(self.config.sample_rate)
+
+    def _channel(self, task):
+        return None
+
+    def _load_waveform(self, task, samples):
+        task.samples = samples.size + 1  # NI plays the pulse plus its trailing zero
+        now = time.perf_counter_ns()
+        return now, now, now
+
+
 class RealDaq(BaseDaq):
     """Independent AI reader, processor, and proactive AO scheduling pipeline."""
 
@@ -4746,7 +3313,6 @@ class RealDaq(BaseDaq):
             reader_stop = threading.Event()
             reader_errors: list[Exception] = []
             scheduler = FinitePulseAo(self.config, self.state, self.core.enqueue_ao_outcome)
-            self.core.set_local_account_sink(None)
             scheduler.start()
             self.scheduler = scheduler
             try:
@@ -4805,8 +3371,6 @@ class RealDaq(BaseDaq):
                     _, safe, esn_ms, _ = self.core.process(
                         batch.values,
                         sample_index=batch.sample_index,
-                        ao_target_sample_index=batch.sample_index,
-                        finite_ao=True,
                         submit_pulse=lambda plan: scheduler.submit(
                             plan, received_ns=batch.received_ns, processing_started_ns=block_started,
                             unread_samples=batch.unread_samples),
@@ -4856,11 +3420,7 @@ class MockDaq(BaseDaq):
         self.overload_ms = overload_ms
         self.replay_index = 0
         self.mock_sample_index = 0
-        self.scheduler = SimulatedAoScheduler(
-            self.config, self.state, self.core.recorder, self.core.commit_actuator_event,
-            self.core.record_ao_outcome, pulse_outcome=self.core.enqueue_ao_outcome,
-        )
-        self.core.set_local_account_sink(self.scheduler.enqueue_local_account)
+        self.scheduler = SimulatedFinitePulseAo(self.config, self.state, self.core.enqueue_ao_outcome)
         if self.config.mock_replay is None:
             raise ValueError("mock mode requires a replay recording")
         self.replay = (self.config.mock_replay_data if self.config.mock_replay_data is not None else
@@ -4870,6 +3430,7 @@ class MockDaq(BaseDaq):
         LOG.info("Mock replay acquisition started: %s", self.config.mock_replay)
         period_s = self.config.chunk_size / self.config.sample_rate
         next_deadline = time.perf_counter()
+        self.scheduler.start()
         try:
             while self.state.snapshot().running:
                 snapshot = self.state.snapshot()
@@ -4885,22 +3446,15 @@ class MockDaq(BaseDaq):
                     time.sleep(self.overload_ms / 1_000)
                 _, safe, esn_ms, _ = self.core.process(
                     electrode_mv, sample_index=source_index,
-                    ao_target_sample_index=source_index + self.config.ao_lead_samples,
                     input_is_electrode_mV=True, raw_ai_V=raw_v,
                     input_roles=("input_1", "input_2"),
                     input_labels=snapshot.electrode_labels, input_analysis_channel_index=snapshot.analysis_channel_index,
+                    submit_pulse=lambda plan: self.scheduler.submit(
+                        plan, received_ns=block_started, processing_started_ns=block_started),
                 )
                 if self.state.snapshot().mode != "closed-loop":
                     safe = np.zeros_like(safe)
-                target_block = source_index // self.config.chunk_size + self.config.ao_lead_chunks
-                command_generation = self.core.last_processed_generation
-                if not self.scheduler.submit(target_block, safe, command_generation,
-                                             self.core.last_pulse_events,
-                                             self.core.last_admitted_pulse_plans):
-                    self.core.record_ao_outcome(command_generation, False,
-                                                "late or stale simulated command rejected")
-                generated = self.scheduler.advance()
-                self.last_command = generated.waveform_v.reshape(1, -1)
+                self.last_command = safe
                 block_ms = (time.perf_counter_ns() - block_started) / 1e6
                 self.mock_sample_index = source_index + valid_count
                 self.telemetry.update_block(
@@ -4914,7 +3468,12 @@ class MockDaq(BaseDaq):
                 else:
                     next_deadline = time.perf_counter()
         finally:
+            self.scheduler.stop()
             self.request_safe_zero()
+
+    def request_safe_zero(self) -> None:
+        super().request_safe_zero()
+        self.scheduler.request_safe_zero()
 
     def _next_input(self) -> np.ndarray:
         indices = (np.arange(self.config.chunk_size) + self.replay_index) % self.replay.sample_count
@@ -4950,14 +3509,9 @@ class Watchdog:
                 LOG.critical("DAQ watchdog expired after %.3fs", age_s)
 
 
-def serializable_config(config: AppConfig, *, clocked_ao: bool = True) -> dict[str, Any]:
+def serializable_config(config: AppConfig) -> dict[str, Any]:
     result = dataclasses.asdict(dataclasses.replace(config, mock_replay_data=None))
     result["chunk_size"] = config.chunk_size
-    if clocked_ao:
-        result["ao_lead_samples"] = config.ao_lead_samples
-        result["ao_deadline_samples"] = config.ao_deadline_samples
-    else:
-        result.pop("ao_target_lead_ms")
     result["record_dir"] = str(config.record_dir)
     result["mock_replay"] = str(config.mock_replay) if config.mock_replay else None
     result.pop("mock_replay_data", None)
@@ -5066,7 +3620,12 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     ))
                     recorder.set_electrode_labels(labels)
                 elif name == "set_analysis_channel":
+                    previous_index = state.snapshot().analysis_channel_index
                     state.set_analysis_channel(int(command.get("index")))
+                    selection = state.snapshot()
+                    if selection.analysis_channel_index != previous_index:
+                        recorder.set_electrode_labels(
+                            selection.electrode_labels, analysis_channel_index=selection.analysis_channel_index)
                 elif name == "set_hardware":
                     snapshot = state.snapshot()
                     if snapshot.recording:
@@ -5307,7 +3866,6 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         sample_rate=args.sample_rate,
         processing_block_ms=args.processing_block_ms,
         measure_ai_backlog=args.measure_ai_backlog,
-        ao_target_lead_ms=args.ao_target_lead_ms,
         passthrough_dc_block_hz=args.passthrough_dc_block_hz,
         pulse_threshold_std=args.pulse_threshold_std,
         pulse_window_sec=args.pulse_window_sec,
@@ -5381,8 +3939,8 @@ async def main() -> int:
 async def run_application(args: argparse.Namespace, log_path: Path) -> int:
     config = config_from_args(args)
     replay_mode = config.mock_replay is not None
-    config.validate(clocked_ao=replay_mode)
-    effective_config = serializable_config(config, clocked_ao=replay_mode)
+    config.validate()
+    effective_config = serializable_config(config)
     LOG.info("Configuration: %s", json.dumps(effective_config, default=str))
     if config.safety.allow_sustained_output_for_dry_test:
         LOG.warning(
@@ -5415,7 +3973,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         trigger_duration_ms=config.trigger_duration_ms,
         trigger_polarity=config.trigger_polarity,
         trigger_refractory_s=config.trigger_refractory_s,
-        finite_output=not replay_mode,
+        finite_output=True,
     )
     telemetry = Telemetry()
     hub = UiHub(config.ui_queue_packets)
@@ -5468,8 +4026,8 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         "controller_config": str(config.controller_config) if config.controller_config else None,
         "esn_error": esn.error,
         "esn_bridge": "application-owned chunk adaptation and stimulation mapping",
-        "ao_scheduler": "simulated-clocked" if replay_mode else "finite-on-demand",
-        "ao_reuse_finite_task": not replay_mode,
+        "ao_scheduler": "finite-on-demand",
+        "ao_reuse_finite_task": True,
         "ao_launch_method": "software-start" if not replay_mode else "simulated",
         "pulse_amplitude_unit": "AO V stimulus-isolator trigger level",
     }

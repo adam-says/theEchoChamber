@@ -16,8 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from benchmarkControllers import (  # noqa: E402
-    CONTROLLERS, DEFAULT_TRACES, LEAD_SWEEP_MS, REFERENCE_COVERAGE,
-    HarnessOwnerShutdownError,
+    CONTROLLERS, DEFAULT_TRACES, REFERENCE_COVERAGE,
     evaluate_case_acceptance, evaluate_collection_acceptance, failed_case_acceptance, json_safe,
     _browser_connection_url, run_replay_case, write_case_checkpoint, write_progress, write_results,
 )
@@ -35,11 +34,8 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--simulation", action="store_true", help="compare responsive plant feedback with stimulation disabled")
     mode.add_argument("--tracking-simulation", action="store_true",
                       help="run the capacity-checked PID target-tracking synthetic scenario")
-    p.add_argument("--lead-sweep", action="store_true", help="repeat the selected mode at every selected AO lead")
     p.add_argument("--trace", type=Path, action="append", help="trace path; repeat to override the three canonical defaults")
     p.add_argument("--controller", choices=CONTROLLERS, action="append", help="controller selection; repeat to select more than one")
-    p.add_argument("--lead-ms", type=float, default=100.0, help="AO target lead for smoke, matrix, and simulation runs")
-    p.add_argument("--leads-ms", type=float, nargs="+", default=list(LEAD_SWEEP_MS), help="lead values used by --lead-sweep")
     p.add_argument("--duration-seconds", type=float, help="finite source duration override; default is 1s for smoke and full trace for matrix")
     p.add_argument("--paced-seconds", type=float, default=1800.0, help="real elapsed duration for each --paced controller run")
     p.add_argument("--simulation-seconds", type=float, default=24.0, help="synthetic plant duration for --simulation")
@@ -48,10 +44,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", type=Path, default=ROOT / "work" / "validation_runs")
     p.add_argument("--progress-log", type=Path, help="JSON Lines progress file; defaults inside --output-dir")
     p.add_argument("--progress-interval-seconds", type=float, default=10.0)
-    p.add_argument("--inject-stall-ms", type=float, default=0.0,
-                   help="inject one producer stall (must be longer than AO lead to test underrun handling)")
-    p.add_argument("--stall-at-second", type=float,
-                   help="finite replay source time at which to inject the stall")
     p.add_argument("--keep-recordings", action="store_true", help="retain the HDF5 recorder file for each case")
     browser = p.add_mutually_exclusive_group()
     browser.add_argument("--browser-ui", action="store_true", help="open index.html automatically and require its WebSocket connection")
@@ -71,12 +63,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.progress_interval_seconds <= 0:
         raise SystemExit("--progress-interval-seconds must be positive")
-    if args.inject_stall_ms < 0 or (args.inject_stall_ms and args.inject_stall_ms <= args.lead_ms):
-        raise SystemExit("--inject-stall-ms must be zero or greater than --lead-ms")
-    if args.inject_stall_ms > 0 and not (args.simulation or args.tracking_simulation) and args.stall_at_second is None:
-        raise SystemExit("finite replay stall injection requires --stall-at-second")
-    if args.stall_at_second is not None and (args.stall_at_second < 0 or args.inject_stall_ms <= 0):
-        raise SystemExit("--stall-at-second requires a positive --inject-stall-ms")
     if args.paced and args.paced_seconds <= 0:
         raise SystemExit("--paced-seconds must be positive")
     if args.paced and not (args.browser_ui or args.external_browser):
@@ -94,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     record_dir = output_dir / "recordings" if args.keep_recordings else None
     start = {
         "type": "validation_started", "pid": os.getpid(),
-        "mode": next(name for name in ("smoke", "matrix", "paced", "simulation", "tracking_simulation", "lead_sweep") if getattr(args, name)),
+        "mode": next(name for name in ("smoke", "matrix", "paced", "simulation", "tracking_simulation") if getattr(args, name)),
         "command_line": sys.argv, "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "browser_mode": ("external" if args.external_browser else "automatic" if args.browser_ui else "not_required"),
         "browser_base_url": args.browser_base_url if args.external_browser else None,
@@ -122,12 +108,9 @@ def main(argv: list[str] | None = None) -> int:
                     "tracking simulation duration must include at least one second after two plant recovery constants")
         for controller in selected:
             simulations.append(run_feedback_comparison(
-                controller, duration_s=duration,
-                lead_ms=args.lead_ms, progress_path=progress,
+                controller, duration_s=duration, progress_path=progress,
                 recording_dir=record_dir, paced=True,
                 plant_settings=plant_settings, pid_settings=pid_settings,
-                inject_stall_ms=args.inject_stall_ms,
-                stall_on_first_pulse=(args.inject_stall_ms > 0 and not args.tracking_simulation),
                 include_capacity_reference=args.tracking_simulation,
             ))
         sim_path = output_dir / f"responsive_simulation_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.json"
@@ -240,11 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
 
-    leads = args.leads_ms if args.lead_sweep else [args.lead_ms]
-    run_kind = "smoke" if args.smoke else "paced" if args.paced else "lead_sweep" if args.lead_sweep else "matrix"
-    case_index = 0
-    if args.lead_sweep and args.duration_seconds is None and not args.smoke:
-        print("Lead sweep uses full traces unless --duration-seconds limits each run.")
+    run_kind = "smoke" if args.smoke else "paced" if args.paced else "matrix"
     if args.smoke:
         duration = args.duration_seconds if args.duration_seconds is not None else 1.0
     elif args.paced:
@@ -258,87 +237,59 @@ def main(argv: list[str] | None = None) -> int:
         requested_scope = "full_replay_case"
     elif run_kind == "paced" and duration >= REFERENCE_COVERAGE["duration_seconds"]:
         requested_scope = "paced_30min_case"
-    progress_owner_unresolved = False
-    for lead in leads:
-        if progress_owner_unresolved:
-            break
-        for trace in traces:
-            if progress_owner_unresolved:
-                break
-            for controller in controllers:
-                case_index += 1
-                print(f"start controller={controller} trace={trace.name} lead_ms={lead:g}", flush=True)
-                try:
-                    result, environment = run_replay_case(
-                        trace, controller, lead_ms=lead, limit_seconds=duration,
-                        paced=args.paced, progress_path=progress,
-                        progress_interval_s=args.progress_interval_seconds,
-                        recording_dir=record_dir,
-                        browser_ui=args.browser_ui or args.external_browser,
-                        external_browser=args.external_browser,
-                        browser_base_url=args.browser_base_url,
-                        expected_source_samples=(36_000_000 if not args.trace else None),
-                        inject_stall_ms=args.inject_stall_ms,
-                        stall_at_seconds=args.stall_at_second,
-                    )
-                except Exception as exc:
-                    failure = {
-                        "case_id": f"{trace.stem}_{controller}_{lead:g}ms_failed",
-                        "source_name": trace.stem,
-                        "source_path": str(trace),
-                        "controller": controller,
-                        "ao_lead_ms": lead,
-                        "exception_type": type(exc).__name__,
-                        "message": str(exc),
-                        "failed_at_utc": datetime.now(timezone.utc).isoformat(),
-                    }
-                    if isinstance(exc, HarnessOwnerShutdownError):
-                        failure.update(exc.failure_fields())
-                    case_failures.append(failure)
-                    collection_progress = evaluate_collection_acceptance(
-                        run_kind, metrics, case_failures, requested_scope=requested_scope,
-                        finalized=False,
-                    )
-                    checkpoint_json, checkpoint_csv = write_case_checkpoint(
-                        output_dir, run_kind=run_kind, case_index=case_index,
-                        failure=failure, requested_scope=requested_scope,
-                        collection_progress=collection_progress,
-                    )
-                    if isinstance(exc, HarnessOwnerShutdownError) and exc.owner_unresolved:
-                        progress_owner_unresolved = True
-                    else:
-                        write_progress(progress, {"type": "case_checkpoint", "case_index": case_index,
-                                                  "case_status": "failed", "json": str(checkpoint_json),
-                                                  "csv": str(checkpoint_csv), "matrix_complete": False})
-                        write_progress(progress, {"type": "case_failed", **failure})
-                    print(f"failed case={failure['case_id']}: {failure['exception_type']}: {failure['message']}",
-                          file=sys.stderr, flush=True)
-                    if progress_owner_unresolved:
-                        print(
-                            "A harness owner is unresolved; stopping collection and skipping further "
-                            "JSONL writes to its file.", file=sys.stderr, flush=True)
-                        break
-                    continue
-                metrics.append(result)
-                environments.append(environment)
-                collection_progress = evaluate_collection_acceptance(
-                    run_kind, metrics, case_failures, requested_scope=requested_scope,
-                    finalized=False,
+    case_index = 0
+    for trace in traces:
+        for controller in controllers:
+            case_index += 1
+            print(f"start controller={controller} trace={trace.name}", flush=True)
+            try:
+                result, environment = run_replay_case(
+                    trace, controller, limit_seconds=duration,
+                    paced=args.paced, progress_path=progress,
+                    progress_interval_s=args.progress_interval_seconds,
+                    recording_dir=record_dir,
+                    browser_ui=args.browser_ui or args.external_browser,
+                    external_browser=args.external_browser,
+                    browser_base_url=args.browser_base_url,
+                    expected_source_samples=(36_000_000 if not args.trace else None),
                 )
+            except Exception as exc:
+                failure = {
+                    "case_id": f"{trace.stem}_{controller}_failed",
+                    "source_name": trace.stem, "source_path": str(trace), "controller": controller,
+                    "exception_type": type(exc).__name__, "message": str(exc),
+                    "failed_at_utc": datetime.now(timezone.utc).isoformat(),
+                }
+                case_failures.append(failure)
                 checkpoint_json, checkpoint_csv = write_case_checkpoint(
                     output_dir, run_kind=run_kind, case_index=case_index,
-                    metrics=result, environment=environment,
-                    requested_scope=requested_scope,
-                    collection_progress=collection_progress,
+                    failure=failure, requested_scope=requested_scope,
+                    collection_progress=evaluate_collection_acceptance(
+                        run_kind, metrics, case_failures, requested_scope=requested_scope, finalized=False),
                 )
                 write_progress(progress, {"type": "case_checkpoint", "case_index": case_index,
-                                          "case_id": result.case_id, "case_status": "completed",
-                                          "json": str(checkpoint_json), "csv": str(checkpoint_csv),
-                                          "matrix_complete": False})
-                print(f"done case={result.case_id} blocks={result.processed_blocks} "
-                      f"p99={result.process_p99_ms:.3f}ms "
-                      f"processing_deadline_misses={result.deadline_exceeded_blocks} "
-                      f"ao_late_commands={result.ao_late_commands}", flush=True)
+                                          "case_status": "failed", "json": str(checkpoint_json),
+                                          "csv": str(checkpoint_csv), "matrix_complete": False})
+                write_progress(progress, {"type": "case_failed", **failure})
+                print(f"failed case={failure['case_id']}: {failure['exception_type']}: {failure['message']}",
+                      file=sys.stderr, flush=True)
+                continue
+            metrics.append(result)
+            environments.append(environment)
+            checkpoint_json, checkpoint_csv = write_case_checkpoint(
+                output_dir, run_kind=run_kind, case_index=case_index,
+                metrics=result, environment=environment, requested_scope=requested_scope,
+                collection_progress=evaluate_collection_acceptance(
+                    run_kind, metrics, case_failures, requested_scope=requested_scope, finalized=False),
+            )
+            write_progress(progress, {"type": "case_checkpoint", "case_index": case_index,
+                                      "case_id": result.case_id, "case_status": "completed",
+                                      "json": str(checkpoint_json), "csv": str(checkpoint_csv),
+                                      "matrix_complete": False})
+            print(f"done case={result.case_id} blocks={result.processed_blocks} "
+                  f"p99={result.process_p99_ms:.3f}ms "
+                  f"processing_deadline_misses={result.deadline_exceeded_blocks} "
+                  f"pulses_committed={result.ao_pulses_committed}", flush=True)
     acceptance = [
         evaluate_case_acceptance(result, run_kind, requested_scope)
         for result in metrics
@@ -354,14 +305,10 @@ def main(argv: list[str] | None = None) -> int:
     json_path, csv_path = write_results(metrics, environments, output_dir, run_kind=run_kind,
                                         acceptance=acceptance, case_failures=case_failures,
                                         collection_acceptance=collection_acceptance)
-    if not progress_owner_unresolved:
-        write_progress(progress, {"type": "validation_complete", "pid": os.getpid(),
-                                  "json": str(json_path), "csv": str(csv_path),
-                                  "completed_at_utc": datetime.now(timezone.utc).isoformat()})
-    if progress_owner_unresolved:
-        print(f"JSON: {json_path}\nCSV: {csv_path}\nProgress JSONL is incomplete: {progress}")
-    else:
-        print(f"JSON: {json_path}\nCSV: {csv_path}\nProgress: {progress}")
+    write_progress(progress, {"type": "validation_complete", "pid": os.getpid(),
+                              "json": str(json_path), "csv": str(csv_path),
+                              "completed_at_utc": datetime.now(timezone.utc).isoformat()})
+    print(f"JSON: {json_path}\nCSV: {csv_path}\nProgress: {progress}")
     failed_runtime = sum(not item["runtime_checks_passed"] for item in acceptance)
     failed_full = sum(item["full_acceptance_passed"] is False for item in acceptance)
     collection_failed = collection_acceptance.get("full_acceptance_passed") is False

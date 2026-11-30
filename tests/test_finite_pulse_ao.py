@@ -110,3 +110,60 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
         assert calls.count([-0.5, -0.5, -0.5, 0.0]) == 1
     finally:
         ao.stop()
+
+
+def test_mock_replay_drives_pulses_through_the_finite_ao_worker(tmp_path):
+    import threading
+    import time
+
+    import dataclasses
+    from replay import signal_generator_pulses
+
+    # The Test controller's dry test: signal-generator pulses on AI0, replayed through the
+    # production finite-pulse worker with its NI calls simulated.
+    args = app.build_parser().parse_args(
+        ["--mock", "--no-browser", "--controller", "test", "--record-dir", str(tmp_path)])
+    config = dataclasses.replace(app.config_from_args(args),
+                                 mock_replay_data=signal_generator_pulses(10.0))
+    config.validate()
+    state = app.RuntimeState(
+        esn_ready=False, start_paused=True, electrode_labels=config.electrode_labels,
+        analysis_channel_index=config.analysis_channel_index, pulse_threshold_std=3.0,
+        pulse_window_sec=10.0, controller="test", finite_output=True)
+    outcomes = []
+
+    class Core(app.ProcessingCore):
+        def _publish_ui(self, *_args, **_kwargs):
+            return None
+
+        def enqueue_ao_outcome(self, outcome):
+            outcomes.append(outcome)
+            super().enqueue_ao_outcome(outcome)
+
+    recorder = app.H5Recorder(config, {})
+    core = Core(config, state, app.EsnRuntime(None, config), recorder, app.UiHub(1), None, app.Telemetry())
+    daq = app.MockDaq(config, state, core, app.Telemetry())
+    thread = threading.Thread(target=daq.run, daemon=True)
+    thread.start()
+    try:
+        state.set_output_settings(amplitude_v=1.0, duration_ms=5.0, polarity="active_high",
+                                  refractory_s=0.01)
+        state.set_acquiring(True)
+        state.set_mode("closed-loop")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state.set_armed(True)
+                break
+            except ValueError:  # waiting for the drain and the simulated waveform load
+                time.sleep(0.01)
+        assert state.snapshot().armed
+        while time.monotonic() < deadline and not any(o.status == "committed" for o in outcomes):
+            time.sleep(0.01)
+        assert any(o.status == "committed" for o in outcomes), [(o.status, o.reason) for o in outcomes]
+        assert state.snapshot().fault is None
+    finally:
+        state.stop()
+        thread.join(5)
+        recorder.close()
+    assert not thread.is_alive()

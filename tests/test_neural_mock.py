@@ -14,6 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import echoChamber as app
+from benchmarkControllers import _VirtualFinitePulseAo
 from tools.run_neural_mock import (
     ConditionResult,
     _HeadlessCore,
@@ -218,7 +219,7 @@ class RuntimeClosureTests(unittest.TestCase):
         settings = {"rule": app.controller_settings_for("rule"),
                     "pid": app.controller_settings_for("pid")}
         config = app.AppConfig(
-            sample_rate=20_000, processing_block_ms=5.0, ao_target_lead_ms=100.0,
+            sample_rate=20_000, processing_block_ms=5.0,
             controller="rule", controller_settings=settings, open_browser=False,
         )
         config.validate()
@@ -229,7 +230,8 @@ class RuntimeClosureTests(unittest.TestCase):
             controller="rule", controller_ready={"esn": False, "rule": True, "pid": True},
             controller_settings=settings, input_mapping_locked=True,
         )
-        scheduler = app.SimulatedAoScheduler(config, state)
+        outcomes: list[app.PulseAoOutcome] = []
+        scheduler = _VirtualFinitePulseAo(config, state, outcomes.append)
         actuator = PulseActuator(pulse_duration_ms=5.0, pulse_frequency_hz=100.0,
                                  refractory_s=0.5)
         actuator.arm()
@@ -239,46 +241,43 @@ class RuntimeClosureTests(unittest.TestCase):
             sample_rate_hz=config.sample_rate, armed=True,
             validity_mask=np.ones(config.chunk_size, dtype=bool),
             amplitude_v=0.5, generation=state.snapshot().generation,
-            scheduler_lead_samples=config.ao_lead_samples, latest_sample_index=99,
-            controller_id="rule",
+            latest_sample_index=99, controller_id="rule", enforce_sample_interval=False,
         )
-        safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
-        safe, safety_reason = safety.process(proposal.waveform_v)
-        self.assertIsNone(safety_reason)
         self.assertTrue(proposal.pulse_plans)
         admitted_plan = proposal.pulse_plans[0]
+        safety = app.StimulusSafetyAdapter(config.safety, config.sample_rate)
+        safe, safety_reason = safety.process(admitted_plan.waveform_v)
+        self.assertIsNone(safety_reason)
         actuator.admit_safe_plan(admitted_plan.pulse_id, safe.reshape(-1))
         safe_plan = app.SafetyAdmittedPulsePlan(
             admitted_plan.pulse_id, admitted_plan.generation,
             admitted_plan.source_onset_sample_index,
             admitted_plan.target_onset_sample_index,
             admitted_plan.latest_sample_index, safe.reshape(-1).copy())
-        self.assertTrue(scheduler.submit(
-            config.ao_lead_chunks, safe.reshape(-1), state.snapshot().generation,
-            proposal.pulse_events, (safe_plan,)))
 
-        # A recoverable switch happens before the first AO refill can commit
-        # this queued proposal. Only scheduler-generated blocks enter the model.
+        # A recoverable switch happens before the finite AO worker can start
+        # this pulse. Only committed pulses enter the model's AO timeline.
         state.begin_recoverable_drain()
+        scheduler.submit(safe_plan)
+        self.assertEqual([outcome.status for outcome in outcomes], ["cancelled"])
+        ao_timeline = np.zeros(3_000, dtype=np.float64)
+        for outcome in outcomes:
+            if outcome.status == "committed":
+                ao_timeline[outcome.start_sample_index:outcome.end_sample_index] += safe_plan.waveform_v
         candidate_model = TwoPopulationNeuralMass(seed=53)
         zero_model = TwoPopulationNeuralMass(seed=53)
         observation = SyntheticElectrodeObservation()
         for first in range(0, 3_000, config.chunk_size):
-            generated = scheduler.advance()
-            self.assertEqual(generated.sample_index, first)
-            self.assertFalse(np.any(generated.waveform_v))
-            candidate_lfp, candidate_state = candidate_model.step_block(
-                first, 0.05, generated.waveform_v)
+            generated = ao_timeline[first:first + config.chunk_size]
+            self.assertFalse(np.any(generated))
+            candidate_lfp, candidate_state = candidate_model.step_block(first, 0.05, generated)
             zero_lfp, zero_state = zero_model.step_block(
                 first, 0.05, np.zeros(config.chunk_size, dtype=np.float64))
-            observed = observation.observe(first, candidate_lfp, generated.waveform_v)
+            observed = observation.observe(first, candidate_lfp, generated)
             np.testing.assert_array_equal(candidate_lfp, zero_lfp)
             np.testing.assert_array_equal(candidate_state["inhibitory_effect_state"],
                                           zero_state["inhibitory_effect_state"])
             self.assertFalse(np.any(observed["artifact_oracle_mask"]))
-        self.assertEqual(scheduler.stats["pulse_committed_samples"], 0)
-        self.assertGreater(scheduler.stats["cancelled_blocks"], 0)
-        self.assertEqual(scheduler.stats["late_commands"], 0)
 
     def test_actual_core_skips_feature_mask_during_drain_then_recomputes(self) -> None:
         settings = {
@@ -287,7 +286,7 @@ class RuntimeClosureTests(unittest.TestCase):
             "pid": app.controller_settings_for("pid"),
         }
         config = app.AppConfig(
-            sample_rate=20_000, processing_block_ms=5.0, ao_target_lead_ms=100.0,
+            sample_rate=20_000, processing_block_ms=5.0,
             controller="rule", controller_settings=settings, open_browser=False,
         )
         config.validate()
@@ -302,23 +301,20 @@ class RuntimeClosureTests(unittest.TestCase):
         core = _HeadlessCore(
             config, state, _UnavailableEsn(), None,
             app.UiHub(config.ui_queue_packets), loop, app.Telemetry())
-        scheduler = app.SimulatedAoScheduler(config, state)
-        core.set_local_account_sink(scheduler.enqueue_local_account)
+        scheduler = _VirtualFinitePulseAo(config, state, core.enqueue_ao_outcome)
         state.set_mode("closed-loop")
         saw_intentional_skip = False
         saw_computed_mask = False
         try:
             for first in range(0, 5_000, config.chunk_size):
-                generated = scheduler.advance()
-                self.assertEqual(generated.sample_index, first)
                 before = state.snapshot()
-                _, safe, _, _ = core.process(
+                core.process(
                     np.zeros((2, config.chunk_size), dtype=np.float64),
                     sample_index=first,
-                    ao_target_sample_index=first + config.ao_lead_samples,
                     input_is_electrode_mV=True,
                     input_roles=("CA3", "Cortex"),
                     input_labels=("CA3", "Cortex"), input_analysis_channel_index=1,
+                    submit_pulse=scheduler.submit,
                 )
                 mask, computed, reason = _core_feature_block(core, before, config.chunk_size)
                 if before.transition_pending:
@@ -329,12 +325,8 @@ class RuntimeClosureTests(unittest.TestCase):
                 elif computed:
                     saw_computed_mask = True
                     self.assertEqual(mask.size, config.chunk_size)
-                accepted = scheduler.submit(
-                    first // config.chunk_size + config.ao_lead_chunks,
-                    safe[0], core.last_processed_generation,
-                    core.last_pulse_events, core.last_admitted_pulse_plans,
-                )
-                self.assertTrue(accepted)
+                # The finite AO worker acknowledges the drain between source blocks.
+                scheduler.service()
                 if computed:
                     break
             self.assertTrue(saw_intentional_skip)
@@ -342,16 +334,10 @@ class RuntimeClosureTests(unittest.TestCase):
             state.begin_recoverable_drain()
             with core._actuator_lock:
                 core.actuator.disarm()
-            for _ in range(config.ao_lead_chunks + 8):
-                snapshot = state.snapshot()
-                if (not snapshot.transition_pending
-                        and scheduler.drain_barrier.pending_generation is None
-                        and scheduler.stats_snapshot()["queue_depth"] == 0):
-                    break
-                scheduler.advance()
+            self.assertTrue(state.snapshot().transition_pending)
+            scheduler.service()
+            core.drain_ao_notifications()
             self.assertFalse(state.snapshot().transition_pending)
-            self.assertIsNone(scheduler.drain_barrier.pending_generation)
-            self.assertEqual(scheduler.stats_snapshot()["queue_depth"], 0)
             self.assertIsNone(state.snapshot().fault)
         finally:
             loop.close()

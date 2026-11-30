@@ -22,9 +22,6 @@
     "ai_max_v": 10.0,
     "terminal_configuration": "RSE"
   },
-  "clocked_mock": {
-    "ao_target_lead_ms": 100.0
-  },
   "esn": {
     "passthrough_dc_block_hz": 0.5,
     "pulse_threshold_std": 3.0,

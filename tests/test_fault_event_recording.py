@@ -33,11 +33,11 @@ class FaultEventRecordingTests(unittest.TestCase):
             "status": "rendered_for_ao",
             "generation": 1,
             "source_onset_sample_index": sample_index + 10,
-            "target_onset_sample_index": sample_index + 10 + config.ao_lead_samples,
+            "target_onset_sample_index": sample_index + 10,
         } for pulse_id in pulse_ids]
         return app.RecordBlock(
             sample_index=sample_index,
-            ao_target_sample_index=sample_index + config.ao_lead_samples,
+            ao_target_sample_index=sample_index,
             ai=np.zeros((2, count)),
             raw_esn=np.zeros((1, count)),
             model_esn=np.zeros((1, count)),
@@ -101,57 +101,6 @@ class FaultEventRecordingTests(unittest.TestCase):
                 )
                 self.assertEqual(int(recording.attrs["committed_samples"]), 0)
                 self.assertEqual(int(recording.attrs["complete"]), 1)
-                self.assertEqual(recording["signals/ai_raw_V"].shape, (2, 0))
-                self.assertEqual(recording["signals/ao_command_V"].shape, (1, 0))
-
-    def test_simulated_scheduler_reports_only_committed_fault_zero_ranges(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            config = replace(
-                app.AppConfig(record_dir=Path(directory), processing_block_ms=5.0,
-                              recorder_batch_s=0.02, recorder_flush_s=0.02),
-            )
-            recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
-            path = recorder.start("simulated-fault-zero")
-            state = app.RuntimeState(
-                esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
-                pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
-                controller_ready={"esn": False, "rule": True, "pid": True},
-            )
-            state.fault("test latched safe fault")
-            scheduler = app.SimulatedAoScheduler(config, state, recorder)
-            flushed_by_writer = threading.Event()
-            original_flush = recorder._flush_action_stages
-
-            def observe_flush():
-                original_flush()
-                if threading.current_thread() is recorder._thread:
-                    flushed_by_writer.set()
-
-            recorder._flush_action_stages = observe_flush
-            try:
-                generated = [scheduler.advance() for _ in range(config.ao_lead_chunks + 5)]
-                self.assertTrue(all(not np.any(block.waveform_v) for block in generated))
-                self.assertEqual(scheduler.stats_snapshot()["generated_sample_count"],
-                                 (config.ao_lead_chunks + 5) * config.chunk_size)
-                self.assertTrue(flushed_by_writer.wait(2.0))
-                recorder.stop_recording(timeout=3.0)
-            finally:
-                recorder.close()
-
-            with h5py.File(path, "r") as recording:
-                rows = recording["events/action_stages"][:]
-                zero_rows = [row for row in rows
-                             if row["stage"].decode().rstrip("\x00") == "zero_substituted"]
-                self.assertTrue(zero_rows)
-                extents = [int(row["range_end_sample_index"]) - int(row["sample_index"])
-                           for row in zero_rows]
-                self.assertTrue(all(extent > 0 and extent % config.chunk_size == 0
-                                    for extent in extents))
-                self.assertTrue(all(int(row["sample_index"]) >= config.ao_lead_samples
-                                    for row in zero_rows))
-                self.assertTrue(all(int(row["generation"]) == state.snapshot().generation
-                                    for row in zero_rows))
-                self.assertEqual(int(recording.attrs["committed_samples"]), 0)
                 self.assertEqual(recording["signals/ai_raw_V"].shape, (2, 0))
                 self.assertEqual(recording["signals/ao_command_V"].shape, (1, 0))
 
@@ -323,15 +272,22 @@ class FaultEventRecordingTests(unittest.TestCase):
             path = recorder.start("ao-overflow-before-commit")
             recorder.MAX_PENDING_ACTION_ROWS = 1
             second_flush_entered, release_second_flush = threading.Event(), threading.Event()
-            flush_number = 0
+            batch_number = 0
             original_flush = recorder._flush_action_stages
+            original_batch = recorder._append_block_record_batch
+
+            def count_batch(batch, start):
+                nonlocal batch_number
+                batch_number += 1
+                return original_batch(batch, start)
+
+            recorder._append_block_record_batch = count_batch
 
             def pause_second_flush():
-                nonlocal flush_number
                 original_flush()
+                # Count only batch flushes; the idle event-only flush can race the submits.
                 if threading.current_thread() is recorder._thread:
-                    flush_number += 1
-                    if flush_number == 2:
+                    if batch_number == 2 and not second_flush_entered.is_set():
                         second_flush_entered.set()
                         if not release_second_flush.wait(2.0):
                             raise TimeoutError("test did not release second-batch metadata flush")

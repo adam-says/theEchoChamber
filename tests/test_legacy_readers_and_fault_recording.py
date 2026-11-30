@@ -147,7 +147,7 @@ def test_v3_viewer_and_replay_scale_volts_once_and_keep_absolute_timeline(
 def test_benchmark_harness_records_finite_prefix_after_fault_and_fails_full_acceptance(
     tmp_path: Path,
 ) -> None:
-    config = benchmark._make_config("rule", 100.0, tmp_path)
+    config = benchmark._make_config("rule", tmp_path)
     metadata = {
         "configuration": app.serializable_config(config),
         "draft_fixture": "finite-source-fault-prefix",
@@ -155,7 +155,7 @@ def test_benchmark_harness_records_finite_prefix_after_fault_and_fails_full_acce
     harness = benchmark._Harness(
         config, "finite-source-fault-prefix", metadata,
         progress_path=None, progress_interval_s=3600.0,
-        paced=False, simulation=False, on_generated=None,
+        paced=False, simulation=False, on_pulse=None,
         browser_ui=False, external_browser=False,
     )
     completed = False
@@ -191,7 +191,7 @@ def test_benchmark_harness_records_finite_prefix_after_fault_and_fails_full_acce
         assert metrics.runtime_fault == "injected latched runtime fault"
         assert metrics.source_samples == total_blocks * chunk
         assert metrics.processed_blocks == total_blocks
-        assert metrics.ao_drain_complete is True
+        assert metrics.ao_pulses_unresolved == 0
         assert metrics.recording_completed is True
         assert metrics.recording_committed_samples == prefix_blocks * chunk
         # finish drains AO notifications without inventing source blocks.
@@ -244,7 +244,7 @@ def test_mock_daq_latched_fault_stops_source_cursor_without_dummy_frames(
         metadata={"fixture": "fault-stop-prefix"},
     )
     config = app.AppConfig(
-        sample_rate=20_000, processing_block_ms=5.0, ao_target_lead_ms=100.0,
+        sample_rate=20_000, processing_block_ms=5.0,
         record_dir=tmp_path, mock_replay=tmp_path / "finite-source.h5",
         mock_replay_data=replay, open_browser=False,
     )

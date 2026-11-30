@@ -33,8 +33,8 @@ class PlantSettings:
 
 TRACKING_PLANT_SETTINGS = PlantSettings(
     # This is a rate-limited example, not a guarantee of tracking. With the
-    # 181.9 ms post-mask feature guard, 100 ms lead, 5 ms pulse and 0.5 s
-    # actuator refractory, the ideal cadence is about 1.27 Hz, not 2 Hz.
+    # 181.9 ms post-mask feature guard, 5 ms pulse and 0.5 s actuator
+    # refractory, the ideal cadence is about 1.46 Hz, not 2 Hz.
     # At tau=5 s that cadence has about 0.00318 mV mean capacity before
     # target margin; the run reports the actual generated cadence separately.
     disturbance_amplitude_mv=0.003,
@@ -105,7 +105,7 @@ def plant_rate_capacity(settings: PlantSettings, max_rate_hz: float, *,
     }
 
 
-def _effective_rate_bound_hz(lead_ms: float, feature_diagnostics: list[dict[str, Any]],
+def _effective_rate_bound_hz(feature_diagnostics: list[dict[str, Any]],
                              settings: PlantSettings) -> tuple[float, dict[str, float]]:
     guard_samples = max((int(item.get("feature_recovery_samples", 0) or 0)
                          for item in feature_diagnostics), default=0)
@@ -113,18 +113,17 @@ def _effective_rate_bound_hz(lead_ms: float, feature_diagnostics: list[dict[str,
     pulse_s = 0.005
     refractory_s = 0.5
     parts = {
-        "ao_lead_ms": float(lead_ms), "pulse_width_ms": pulse_s * 1000.0,
+        "pulse_width_ms": pulse_s * 1000.0,
         "feature_recovery_samples": float(guard_samples),
         "feature_recovery_s": guard_s, "actuator_refractory_s": refractory_s,
     }
-    return 1.0 / max(1e-12, lead_ms / 1000.0 + pulse_s + guard_s + refractory_s), parts
+    return 1.0 / max(1e-12, pulse_s + guard_s + refractory_s), parts
 
 
 def _summarize_capacity_reference(plant: ResponsiveSyntheticPlant, metrics: Any, *,
-                                  duration_s: float, lead_ms: float,
+                                  duration_s: float,
                                   target_z: float, target_correction_mv: float | None,
-                                  max_rate_hz: float, feature_diagnostics: list[dict[str, Any]],
-                                  scheduler_stats: dict[str, Any]) -> dict[str, Any]:
+                                  max_rate_hz: float, feature_diagnostics: list[dict[str, Any]]) -> dict[str, Any]:
     settings = plant.settings
     block_s = settings.block_samples / settings.sample_rate_hz
     steady_start = settings.disturbance_start_s + 2.0 * settings.effect_recovery_s
@@ -143,12 +142,11 @@ def _summarize_capacity_reference(plant: ResponsiveSyntheticPlant, metrics: Any,
     source_samples = int(metric("source_samples"))
     source_coverage = source_samples / expected_samples if expected_samples else 0.0
     source_gaps = int(metric("source_index_gap_samples"))
-    skipped_samples = int(metric("skipped_source_samples"))
-    full_source = bool(source_coverage >= 1.0 - 1e-12 and source_gaps == 0 and skipped_samples == 0)
+    full_source = bool(source_coverage >= 1.0 - 1e-12 and source_gaps == 0)
     expected_window_samples = int(round(window_seconds * settings.sample_rate_hz))
     observed_window_samples = int(steady_values.size * settings.block_samples)
     window_complete = bool(window_seconds > 0 and steady_values.size == round(window_seconds / block_s))
-    bound, bound_basis = _effective_rate_bound_hz(lead_ms, feature_diagnostics, settings)
+    bound, bound_basis = _effective_rate_bound_hz(feature_diagnostics, settings)
     max_requested_observed = float(metric("max_requested_rate_hz"))
     max_request_limit_reached = max_requested_observed >= max_rate_hz - 1e-9
     theoretical = plant_rate_capacity(
@@ -161,7 +159,7 @@ def _summarize_capacity_reference(plant: ResponsiveSyntheticPlant, metrics: Any,
         "controller": "pid",
         "pid_reference_settings": {"kp": 1.0, "ki": 0.0, "kd": 0.0,
                                     "target_z": -1000.0, "max_rate_hz": max_rate_hz},
-        "lead_ms": float(lead_ms), "effective_rate_bound_hz": bound,
+        "effective_rate_bound_hz": bound,
         "effective_rate_bound_basis": bound_basis,
         "requested_rate_limit_hz": float(max_rate_hz),
         "target_z_for_capacity": float(target_z),
@@ -180,11 +178,9 @@ def _summarize_capacity_reference(plant: ResponsiveSyntheticPlant, metrics: Any,
         "generated_cadence_formula_mean_capacity_mv": theoretical["measured_generated_mean_capacity_mv"],
         "source_coverage_fraction": float(source_coverage),
         "source_gap_samples": source_gaps,
-        "skipped_source_samples": skipped_samples,
         "full_source_coverage": full_source,
         "max_requested_rate_observed_hz": max_requested_observed,
         "max_request_limit_reached": bool(max_request_limit_reached),
-        "scheduler": scheduler_stats,
         "capacity_reference_reaches_target": bool(
             full_source and window_complete and max_request_limit_reached
             and margin is not None and margin >= 0.0),
@@ -193,7 +189,7 @@ def _summarize_capacity_reference(plant: ResponsiveSyntheticPlant, metrics: Any,
 
 
 class ResponsiveSyntheticPlant:
-    """A delayed, generic inhibitory response driven by generated AO commands."""
+    """A delayed, generic inhibitory response driven by committed finite pulses."""
 
     def __init__(self, settings: PlantSettings | None = None):
         self.settings = settings or PlantSettings()
@@ -203,9 +199,8 @@ class ResponsiveSyntheticPlant:
         self.pending_effects: dict[int, int] = {}
         self.reduction_mv = 0.0
         self.last_sample_index: int | None = None
-        self.last_generated_active = False
+        self.pulse_samples = round(0.005 * self.fs)  # 5 ms finite trigger pulse
         self.generated_nonzero_samples = 0
-        self.rejected_or_zero_blocks = 0
         self.command_effect_sample_count = 0
         self.command_effect_pulse_count = 0
         self.command_effect_sample_indices: list[int] = []
@@ -214,23 +209,15 @@ class ResponsiveSyntheticPlant:
         self.last_reduction_samples_mv = np.zeros(0, dtype=np.float64)
         self._lock = threading.RLock()
 
-    def observe_generated_ao(self, generated: app.GeneratedAoBlock) -> None:
-        """Queue only output the AO scheduler actually generated."""
+    def observe_pulse(self, onset_sample_index: int) -> None:
+        """Queue the effect of one committed finite pulse, starting at its source onset."""
         with self._lock:
-            self._observe_generated_ao(generated)
-
-    def _observe_generated_ao(self, generated: app.GeneratedAoBlock) -> None:
-        waveform = np.asarray(generated.waveform_v, dtype=np.float64).reshape(-1)
-        self.generated_nonzero_samples += int(np.count_nonzero(waveform))
-        accepted = generated.stage in {"ao_committed", "tail_preserved"}
-        if not accepted or not np.any(waveform):
-            self.rejected_or_zero_blocks += 1
-        active = np.abs(waveform) >= 0.04 if accepted else np.zeros(waveform.size, dtype=bool)
-        edges = np.flatnonzero(active & ~np.r_[self.last_generated_active, active[:-1]])
-        for edge in edges:
-            effect_index = generated.sample_index + int(edge) + self.effect_delay_samples
+            self.generated_nonzero_samples += self.pulse_samples
+            effect_index = int(onset_sample_index) + self.effect_delay_samples
+            if self.last_sample_index is not None:
+                # A paced commit can arrive after its effect sample was generated; apply it next.
+                effect_index = max(effect_index, self.last_sample_index)
             self.pending_effects[effect_index] = self.pending_effects.get(effect_index, 0) + 1
-        self.last_generated_active = bool(active[-1]) if active.size else self.last_generated_active
 
     def next_block(self, sample_index: int, count: int | None = None) -> np.ndarray:
         with self._lock:
@@ -245,7 +232,6 @@ class ResponsiveSyntheticPlant:
             # missing command or activity history.
             self.pending_effects.clear()
             self.reduction_mv = 0.0
-            self.last_generated_active = False
         t = (sample_index + np.arange(count, dtype=np.int64)) / self.fs
         reduction = np.zeros(count, dtype=np.float64)
         for i in range(count):
@@ -603,11 +589,9 @@ def _summarize_plant_recovery(plant: ResponsiveSyntheticPlant,
 
 
 def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_s: float = 24.0,
-                        lead_ms: float = 100.0, progress_path: Path | None = None,
+                        progress_path: Path | None = None,
                         recording_dir: Path | None = None, progress_interval_s: float = 10.0,
                         paced: bool = False, seed: int = 1414,
-                        inject_stall_ms: float = 0.0,
-                        stall_on_first_pulse: bool = False,
                         plant_settings: PlantSettings | None = None,
                         pid_settings: dict[str, float] | None = None,
                         capacity_target_z: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -623,12 +607,10 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
         record_dir.mkdir(parents=True, exist_ok=True)
     settings = replace(plant_settings, seed=seed) if plant_settings is not None else PlantSettings(seed=seed)
     plant = ResponsiveSyntheticPlant(settings)
-    config = _make_config(controller, lead_ms, record_dir, pid_settings_override=pid_settings)
+    config = _make_config(controller, record_dir, pid_settings_override=pid_settings)
     if not paced:
-        # The deterministic plant advances the software AO clock in exact
-        # five-millisecond virtual ticks. Size its asynchronous recorder queue
-        # for this finite fixture so test execution speed cannot manufacture an
-        # overflow that would not occur in paced operation.
+        # Size the asynchronous recorder queue for this finite fixture so test
+        # execution speed cannot manufacture an overflow that paced operation would not.
         config = replace(config, logger_queue_blocks=max(
             config.logger_queue_blocks,
             int(np.ceil(duration_s * config.sample_rate / config.chunk_size)) + 64,
@@ -645,9 +627,7 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
     }
     harness = _Harness(config, source_name, metadata, progress_path=progress_path,
                        progress_interval_s=progress_interval_s, paced=paced,
-                       simulation=True, on_generated=plant.observe_generated_ao,
-                       inject_stall_ms=inject_stall_ms,
-                       stall_on_first_pulse=stall_on_first_pulse)
+                       simulation=True, on_pulse=plant.observe_pulse)
     roles, labels, analysis_channel_index = ("CA3", "Cortex"), ("CA3", "EC"), 1
     blocks = int(np.ceil(duration_s * config.sample_rate / config.chunk_size))
     controller_trace: list[tuple[float, float, float]] = []
@@ -656,30 +636,22 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
         for block in range(blocks):
             first = block * config.chunk_size
             values = plant.next_block(first, config.chunk_size)
-            generated = harness.process(first, values, roles, labels, analysis_channel_index, stim_enabled=stim_enabled)
-            if generated.stage == "skipped_source_block":
-                controller_trace.append((first / config.sample_rate, float("nan"), float("nan")))
-                feature_trace.append({"feature_valid": False,
-                                      "feature_invalid_sample_count": config.chunk_size,
-                                      "stimulated_sample_count": 0,
-                                      "feature_recovery_samples": 0})
-            else:
-                diagnostics = harness.core._last_diagnostics
-                z = diagnostics.get("z_score")
-                rate = diagnostics.get("requested_rate_hz", 0.0)
-                feature_trace.append({
-                    key: diagnostics.get(key) for key in (
-                        "feature_valid", "feature_invalid_sample_count",
-                        "stimulated_sample_count", "feature_recovery_samples",
-                        "feature_recovery_remaining_samples", "reason",
-                        "baseline_std_mv",
-                    )
-                })
-                controller_trace.append((first / config.sample_rate,
-                                         float(z) if z is not None and np.isfinite(z) else float("nan"),
-                                         float(rate) if rate is not None and np.isfinite(rate) else float("nan")))
+            harness.process(first, values, roles, labels, analysis_channel_index, stim_enabled=stim_enabled)
+            diagnostics = harness.core._last_diagnostics
+            z = diagnostics.get("z_score")
+            rate = diagnostics.get("requested_rate_hz", 0.0)
+            feature_trace.append({
+                key: diagnostics.get(key) for key in (
+                    "feature_valid", "feature_invalid_sample_count",
+                    "stimulated_sample_count", "feature_recovery_samples",
+                    "feature_recovery_remaining_samples", "reason",
+                    "baseline_std_mv",
+                )
+            })
+            controller_trace.append((first / config.sample_rate,
+                                     float(z) if z is not None and np.isfinite(z) else float("nan"),
+                                     float(rate) if rate is not None and np.isfinite(rate) else float("nan")))
         metrics = harness.finish()
-        scheduler_stats = harness.scheduler.stats_snapshot()
         activity = _summarize_activity(plant)
         tracking = _summarize_target_tracking(
             controller_trace, settings,
@@ -689,7 +661,6 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
             source_duration_s=duration_s,
             source_samples_seen=metrics.source_samples,
             source_gap_samples=metrics.source_index_gap_samples,
-            skipped_source_samples=metrics.skipped_source_samples,
         )
         target_z = float(config.controller_settings.get("pid", {}).get("target_z", 1.0))
         capacity_target = float(capacity_target_z if capacity_target_z is not None else target_z)
@@ -706,8 +677,7 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
                              if disturbance_start <= index < disturbance_stop]
         measured_rate = (len(generated_effects)
                          / max(1e-12, settings.disturbance_stop_s - settings.disturbance_start_s))
-        effective_rate_bound, effective_rate_basis = _effective_rate_bound_hz(
-            lead_ms, feature_trace, settings)
+        effective_rate_bound, effective_rate_basis = _effective_rate_bound_hz(feature_trace, settings)
         max_rate = float(config.controller_settings.get("pid", {}).get("max_rate_hz", 2.0))
         capacity = plant_rate_capacity(
             settings, max_rate, effective_max_rate_hz=effective_rate_bound)
@@ -729,14 +699,14 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
             "controller": controller,
             "stimulation_enabled": stim_enabled,
             "duration_seconds": duration_s,
-            "lead_ms": lead_ms,
             "environment": {
                 "python": __import__("platform").python_version(),
                 "platform": __import__("platform").platform(),
                 "git_revision": git_revision(),
                 "source_checksum": hashlib_sha256_json(settings.__dict__),
                 "config": app.serializable_config(config),
-                "ao_scheduler": scheduler_stats,
+                "ao_output": ("production FinitePulseAo worker, NI simulated" if paced
+                              else "virtual finite pulses on the source clock"),
                 "physical_pulse_claims": False,
             },
             "plant": asdict(settings),
@@ -773,7 +743,7 @@ def run_responsive_case(controller: str, *, stim_enabled: bool = True, duration_
     return report, {"plant": plant, "metrics": metrics}
 
 
-def run_capacity_reference_case(*, duration_s: float, lead_ms: float,
+def run_capacity_reference_case(*, duration_s: float,
                                 progress_path: Path | None = None,
                                 recording_dir: Path | None = None,
                                 plant_settings: PlantSettings,
@@ -791,11 +761,11 @@ def run_capacity_reference_case(*, duration_s: float, lead_ms: float,
         "type": "capacity_reference_started", "controller": "pid",
         "pid_reference_settings": {key: reference_pid[key]
                                     for key in ("kp", "ki", "kd", "target_z", "max_rate_hz")},
-        "duration_seconds": duration_s, "lead_ms": lead_ms,
+        "duration_seconds": duration_s,
         "physical_pulse_claims": False,
     })
     reference_report, data = run_responsive_case(
-        "pid", stim_enabled=True, duration_s=duration_s, lead_ms=lead_ms,
+        "pid", stim_enabled=True, duration_s=duration_s,
         progress_path=progress_path,
         recording_dir=(recording_dir / "capacity_reference") if recording_dir is not None else None,
         paced=paced, plant_settings=plant_settings, pid_settings=reference_pid,
@@ -805,11 +775,10 @@ def run_capacity_reference_case(*, duration_s: float, lead_ms: float,
     metrics = reference_report["metrics"]
     capacity = _summarize_capacity_reference(
         data["plant"], metrics,
-        duration_s=duration_s, lead_ms=lead_ms, target_z=target_z,
+        duration_s=duration_s, target_z=target_z,
         target_correction_mv=usage["target_correction_required_mv_for_capacity_reference_z"],
         max_rate_hz=max_rate_hz,
         feature_diagnostics=reference_report["controller_tracking_trace"],
-        scheduler_stats=reference_report["environment"]["ao_scheduler"],
     )
     result = {
         **capacity,
@@ -837,31 +806,27 @@ def hashlib_sha256_json(value: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def run_feedback_comparison(controller: str, *, duration_s: float = 24.0, lead_ms: float = 100.0,
+def run_feedback_comparison(controller: str, *, duration_s: float = 24.0,
                             progress_path: Path | None = None, recording_dir: Path | None = None,
                             paced: bool = False, plant_settings: PlantSettings | None = None,
                             pid_settings: dict[str, float] | None = None,
-                            inject_stall_ms: float = 0.0,
-                            stall_on_first_pulse: bool = False,
                             include_capacity_reference: bool = False) -> dict[str, Any]:
     enabled, enabled_data = run_responsive_case(
-        controller, stim_enabled=True, duration_s=duration_s, lead_ms=lead_ms,
+        controller, stim_enabled=True, duration_s=duration_s,
         progress_path=progress_path, recording_dir=recording_dir, paced=paced,
         plant_settings=plant_settings, pid_settings=pid_settings,
-        inject_stall_ms=inject_stall_ms, stall_on_first_pulse=stall_on_first_pulse,
     )
     disabled, disabled_data = run_responsive_case(
-        controller, stim_enabled=False, duration_s=duration_s, lead_ms=lead_ms,
+        controller, stim_enabled=False, duration_s=duration_s,
         progress_path=progress_path, recording_dir=recording_dir, paced=paced,
         plant_settings=plant_settings, pid_settings=pid_settings,
-        inject_stall_ms=0.0, stall_on_first_pulse=False,
     )
     capacity_reference = None
     if include_capacity_reference:
         if plant_settings is None:
             raise ValueError("a plant_settings fixture is required for a capacity reference")
         capacity_reference = run_capacity_reference_case(
-            duration_s=duration_s, lead_ms=lead_ms, progress_path=progress_path,
+            duration_s=duration_s, progress_path=progress_path,
             recording_dir=recording_dir, plant_settings=plant_settings,
             target_z=float((pid_settings or TRACKING_PID_SETTINGS).get("target_z", 1.0)),
             max_rate_hz=float((pid_settings or TRACKING_PID_SETTINGS).get("max_rate_hz", 2.0)),

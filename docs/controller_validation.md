@@ -1,7 +1,10 @@
 # Validate the controller paths
 
 Use this guide to run the controller smoke, synthetic simulations, replay
-matrix, or paced soak. These checks use software AO scheduling. They do not
+matrix, or paced soak. Every case drives the processing core the way the rig
+does: finite pulses, one admitted pulse plan at a time. Paced runs hand pulses to
+the production finite-pulse worker with the NI calls simulated; unpaced runs
+apply the same admission rules on the source sample clock. They do not
 measure physical stimulation. Hardware work remains **ALL UNVERIFIED**. Follow
 [the NI staged controller protocol](ni_controller_protocol.md) before connecting
 AO to an isolator or preparation.
@@ -40,7 +43,7 @@ Run one second for every selected trace and controller pair:
 By default, the smoke selects all three canonical traces. It fails if a
 required trace is missing instead of silently omitting that input. The smoke
 uses the shared processing core, pulse actuator, safety adapter, recorder, UI
-serializer, and AO scheduler. It checks a short real input path. It does not
+serializer, and finite pulse output. It checks a short real input path. It does not
 count toward the 30-minute matrix or paced acceptance.
 
 Pass `--trace PATH` once per trace to select other replay files. Pass
@@ -56,7 +59,7 @@ Compare each controller with stimulation enabled and disabled:
 ```
 
 The deterministic plant is a software fixture, not a tissue model. It applies
-an effect only when the simulated AO scheduler generates a nonzero command.
+an effect only for committed pulses, starting at each pulse's source onset.
 This command uses short scenario durations. It does not count toward replay
 acceptance.
 
@@ -141,7 +144,7 @@ Run all three controllers on each of the three full finite recordings:
 ```
 
 The matrix contains nine cases. The runner stops at finite EOF, disarms output,
-and drains the simulated AO queue. It then flushes queued typed AO outcomes
+and lets any playing pulse finish. It then flushes queued typed AO outcomes
 without creating another source block. It does not wrap a recording. A run
 longer than the available source is rejected. A shorter `--duration-seconds`
 run is diagnostic and cannot pass the full-duration gate.
@@ -181,43 +184,29 @@ diagnostic. The matrix or paced collection fails if any required case fails.
 
 The unpaced recorder uses a bounded queue. When backlog reaches its configured
 threshold, the producer waits between blocks for the writer to drain. This wait
-does not advance the AO clock, change source indices, or enter
+does not change source indices or enter
 `AsyncUiProcessingCore.process` timing. A 30-second wait with no queue progress
 fails the case. Paced runs do not use this wait policy; recorder overflow fails
 the case.
 
-## Sweep AO target lead
+## Check controller activity after calibration
 
-The default lead sweep tests 100, 75, 50, 40, 30, and 20 ms:
-
-```powershell
-.\.venv\Scripts\python.exe tools\validate_controllers.py --smoke --lead-sweep
-```
-
-Replace `--smoke` with `--matrix` to repeat the full matrix at every lead. The
-100 ms lead remains the reference setting. The command reports each lead and
-does not change a hardware setting. The one-second smoke ends before the
-one-second settling and ten-second baseline calibration complete. Treat a
-smoke lead sweep as scheduler timing diagnostics, not evidence of active Rule
-or PID output.
-
-To inspect controller activity after calibration, pace for 45 seconds at each
-lead and controller. Thirty-two seconds is only a nominal floor based on
-11 seconds of expected settling and calibration; it may not leave 20 seconds of
-eligible data. Start the local UI server, then pass one trace explicitly:
+The one-second smoke ends before the one-second settling and ten-second
+baseline calibration complete, so it shows timing only. To inspect controller
+activity, pace 45 seconds per controller on one trace. Start the local UI
+server, then pass the trace explicitly:
 
 ```powershell
 python -m http.server 8000 --directory .
 .\.venv\Scripts\python.exe tools\validate_controllers.py --paced --external-browser `
   --browser-base-url http://127.0.0.1:8000 `
   --trace recordings\ca3_slow_waves\2026_08_06_0000.h5 `
-  --lead-sweep --duration-seconds 45 --keep-recordings
+  --duration-seconds 45 --keep-recordings
 ```
 
 Verify that each case records at least 400,000 eligible post-calibration source
-samples, with contiguous absolute indices and no gaps. A readiness banner or
-elapsed duration does not prove post-calibration coverage. This sweep does not
-pass the 30-minute acceptance gate.
+samples, with contiguous absolute indices and no gaps. This run does not pass
+the 30-minute acceptance gate.
 
 ## Run the paced 30-minute acceptance set
 
@@ -243,27 +232,12 @@ of `--external-browser` to open the page automatically.
 Use `--paced-seconds 10` for a pacing smoke. It still waits on real elapsed
 time and requires a browser page. It does not count as a 30-minute pass.
 
-## Check fault handling with a producer stall
-
-Inject a 150 ms stall at 12 seconds of source time:
-
-```powershell
-.\.venv\Scripts\python.exe tools\validate_controllers.py --smoke --trace PATH_TO_TRACE.h5 `
-  --controller pid --duration-seconds 20 --inject-stall-ms 150 --stall-at-second 12
-```
-
-The scheduler keeps its own clock. A command that misses its scheduled AO
-sample must fault and must not change the synthetic plant. Check the fault,
-active-demand misses, pulse request IDs, commit IDs, and final drain state. AO
-samples already accepted by the simulated output buffer may play at their
-scheduled indices while the queue drains.
-
 ## Read the result files
 
 Each run writes JSON and CSV under `work/validation_runs`. The files contain
 source hashes, controller settings, timing, source continuity, recorder
-completion, UI packet counts, scheduler counters, pulse outcomes, and AO drain
-state. The progress JSONL records the process ID, run state, and case progress.
+completion, UI packet counts, and finite pulse outcomes (submitted, committed,
+cancelled, unknown, unresolved). The progress JSONL records the process ID, run state, and case progress.
 
 The [full-recording ESN threshold parity report](validation/esn-full-parity/README.md)
 documents the historical result for the earlier `f6147a59` bridge. The current
@@ -358,20 +332,22 @@ recorder submission, and UI submission. Component timings are diagnostic
 subsets of that interval. Recorder waits between unpaced blocks are excluded.
 
 For each full replay case, require all 36,000,000 source samples, no source
-gaps or skipped samples, no deadline misses, no late or stale AO commands, no
-active-demand misses, no noncommitted nonzero AO blocks, complete recording,
-consumed UI packets, and a completed drain with an empty queue. Require every
+gaps, no deadline misses, no runtime fault, every submitted pulse resolved as
+committed or cancelled with none in an unknown output state, complete
+recording, and consumed UI packets. Require every
 proposed pulse to be classified: `requested_pulse_events` must equal the sum of
 `rendered_pulse_events` and `rejected_pulse_events`, and
 `unclassified_pulse_events` must be zero.
 
-Report `ao_zero_substitutions` separately. The scheduler may insert zeros for
-scheduled transitions or during drain. A zero substitution count of zero is
-not an acceptance requirement. Check active-demand misses, late commands,
-stale rejections, noncommitted nonzero blocks, and the final drain state as
-separate measures.
+Cancelled pulses are expected: the finite worker cancels a pulse while another
+is still playing or inside the onset-to-onset minimum interval.
 
 ## Current replay status
+
+The results below were measured on the earlier continuous-AO path (100 ms
+lead, simulated AO scheduler), which has been removed. They are historical and
+do not describe the current finite-pulse path; rerun the matrix and paced set
+to obtain current evidence.
 
 The `e965d808` full matrix completed all nine 30-minute cases on October 29,
 2026. Each processed 360,000 blocks and 36,000,000 samples. All nine failed the
@@ -500,13 +476,6 @@ acceptance. The full nine-case matrix later completed and failed timing
 acceptance.
 The figures are summarized in
 [`validation/reporting-prefix-bb65477/summary.json`](validation/reporting-prefix-bb65477/summary.json).
-
-For the post-calibration lead sweep, use 45 seconds per controller and lead.
-Thirty-two seconds is a nominal floor based on an expected 11-second calibration
-and settling period; it does not guarantee 20 seconds of eligible data. Verify
-at least 400,000 eligible post-calibration samples and contiguous HDF5 source
-coverage in each case. A readiness banner or elapsed duration does not prove
-post-calibration coverage.
 
 The default six-segment simulation on `2a3a1fb` wrote JSON before CSV export
 failed on an unavailable ESN post-settling tracking field. The audit found five

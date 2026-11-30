@@ -25,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import echoChamber as app
+from benchmarkControllers import _VirtualFinitePulseAo
 from controllers import CausalEnvelope
 from mock_neural import (
     ElectrodeArtifactParameters,
@@ -194,11 +195,10 @@ def _run_core_condition(
     config = app.AppConfig(
         sample_rate=fs,
         processing_block_ms=5.0,
-        ao_target_lead_ms=100.0,
         stimulation_recovery_ms=artifact_parameters.blanking_ms,
         electrode_labels=("CA3", "Cortex"),
         source_channel_regions=("CA3", "Cortex"),
-        ctx_index=1,
+        analysis_channel_index=0,
         controller="rule",
         controller_settings=settings,
         record_dir=record_dir,
@@ -215,7 +215,7 @@ def _run_core_condition(
 
     state = app.RuntimeState(
         esn_ready=False, start_paused=False,
-        electrode_labels=("CA3", "Cortex"), ctx_index=1,
+        electrode_labels=("CA3", "Cortex"), analysis_channel_index=0,
         pulse_threshold_std=config.pulse_threshold_std,
         pulse_window_sec=config.pulse_window_sec,
         pulse_polarity=config.pulse_polarity,
@@ -224,6 +224,7 @@ def _run_core_condition(
         controller_settings=settings,
         pulse_max_amplitude_v=amp_limit,
         input_mapping_locked=True,
+        finite_output=True,
     )
     metadata = {
         "configuration": app.serializable_config(config),
@@ -249,17 +250,35 @@ def _run_core_condition(
     loop = asyncio.new_event_loop()
     core = _HeadlessCore(config, state, _UnavailableEsn(), recorder,
                          app.UiHub(config.ui_queue_packets), loop, app.Telemetry())
-    scheduler = app.SimulatedAoScheduler(
-        config, state, recorder,
-        ao_outcome=core.record_ao_outcome,
-        pulse_outcome=core.enqueue_ao_outcome,
-    )
-    core.set_local_account_sink(scheduler.enqueue_local_account)
-    # Leave the initial state visible to the scheduler so it owns the zero
-    # drain transaction at the current absolute sample frontier.
+    # Committed finite pulses drive the model from their source onset. A pulse is
+    # committed while its source block is processed, after the model has already
+    # produced that block, so it can only take effect from the next unsimulated sample.
+    ao_timeline = np.zeros(count + 4 * chunk, dtype=np.float64)
+    plans: dict[str, Any] = {}
+    pulse_counts = {"submitted": 0, "committed": 0, "cancelled": 0, "committed_samples": 0}
+    next_unsimulated = [0]
+
+    def publish(outcome: app.PulseAoOutcome) -> None:
+        if outcome.status == "committed":
+            plan = plans[outcome.pulse_id]
+            start = max(int(plan.source_onset_sample_index), next_unsimulated[0])
+            ao_timeline[start:start + plan.waveform_v.size] += plan.waveform_v
+            pulse_counts["committed"] += 1
+            pulse_counts["committed_samples"] += outcome.end_sample_index - outcome.start_sample_index
+        elif outcome.status == "cancelled":
+            pulse_counts["cancelled"] += 1
+        core.enqueue_ao_outcome(outcome)
+
+    scheduler = _VirtualFinitePulseAo(config, state, publish)
+
+    def submit_pulse(plan: Any) -> None:
+        plans[plan.pulse_id] = plan
+        pulse_counts["submitted"] += 1
+        scheduler.submit(plan)
+
     state.set_mode("closed-loop")
-    if feedback_enabled:
-        state.set_stim("threshold_pulse", PULSE_AMPLITUDE_V, max_gain=amp_limit)
+    state.set_output_settings(amplitude_v=PULSE_AMPLITUDE_V if feedback_enabled else 0.0,
+                              duration_ms=5.0, polarity="active_high", refractory_s=0.5)
     model = TwoPopulationNeuralMass(parameters, seed=seed)
     observation = SyntheticElectrodeObservation(artifact_parameters)
     clean_shadow = CausalEnvelope(fs, band_hz=(100.0, 250.0))
@@ -292,21 +311,16 @@ def _run_core_condition(
     feature_skip_rows: list[dict[str, Any]] = []
     scheduler_generated_nonzero = 0
     drain_generated_nonzero = 0
-    drain_committed_tail_blocks: list[dict[str, Any]] = []
-    drain_unexplained_nonzero_blocks: list[dict[str, Any]] = []
     scheduler_faults: list[str] = []
     source_samples_processed = 0
     explicit_arm_sample: int | None = None
     first_ao_nonzero: int | None = None
     first_effect_nonzero: int | None = None
-    submit_rejections = 0
     try:
         for first in range(0, count, chunk):
-            generated = scheduler.advance()
-            if generated.sample_index != first:
-                raise RuntimeError(
-                    f"virtual AO/source phase mismatch: AO={generated.sample_index}, source={first}")
-            generated_ao = np.asarray(generated.waveform_v, dtype=np.float64).reshape(-1)
+            scheduler.service()
+            generated_ao = ao_timeline[first:first + chunk].copy()
+            next_unsimulated[0] = first + chunk
             nonzero = _first_nonzero_index(generated_ao)
             if nonzero is not None and first_ao_nonzero is None:
                 first_ao_nonzero = first + nonzero
@@ -332,11 +346,11 @@ def _run_core_condition(
             _, safe, _esn_ms, safety_reason = core.process(
                 input_mv,
                 sample_index=first,
-                ao_target_sample_index=first + config.ao_lead_samples,
                 input_is_electrode_mV=True,
                 input_roles=("CA3", "Cortex"),
                 input_labels=("CA3", "Cortex"),
-                input_ctx_index=1,
+                input_analysis_channel_index=0,
+                submit_pulse=submit_pulse,
             )
             source_samples_processed += chunk
             controller = core.controllers["rule"]
@@ -373,13 +387,6 @@ def _run_core_condition(
                 event_log.append(row)
 
             snapshot = state.snapshot()
-            target_block = first // chunk + config.ao_lead_chunks
-            if not scheduler.submit(
-                target_block, safe[0], core.last_processed_generation,
-                core.last_pulse_events, core.last_admitted_pulse_plans,
-            ):
-                submit_rejections += 1
-
             if (feedback_enabled and not explicit_arm_sample and snapshot.controller_calibrated
                     and not snapshot.transition_pending and snapshot.fault is None):
                 state.set_armed(True)
@@ -389,39 +396,20 @@ def _run_core_condition(
                 scheduler_faults.append(f"runtime: {snapshot.fault}")
                 break
 
-        before_drain = state.snapshot()
-        # Finite-source EOF is itself a transaction boundary. Start a real
-        # recoverable drain even when the controller was already disarmed;
-        # otherwise buffered zero commands can remain queued without a barrier.
+        # Finite-source EOF is a transaction boundary: disarm and let the idle
+        # output worker acknowledge the drain. Pulse tails past EOF are output
+        # already committed before the boundary, never new output.
         state.begin_recoverable_drain()
         with core._actuator_lock:
             core.actuator.disarm()
-        drain_steps = 0
-        for _ in range(config.ao_lead_chunks + 8):
-            snapshot = state.snapshot()
-            if (not snapshot.transition_pending
-                    and scheduler.drain_barrier.pending_generation is None
-                    and scheduler.stats_snapshot()["queue_depth"] == 0):
-                break
-            drained = scheduler.advance()
-            drain_steps += 1
-            if np.any(drained.waveform_v):
-                block = {
-                    "sample_index": int(drained.sample_index),
-                    "generation": int(drained.generation),
-                    "stage": str(drained.stage),
-                    "nonzero_samples": int(np.count_nonzero(drained.waveform_v)),
-                }
-                drain_generated_nonzero += block["nonzero_samples"]
-                if drained.stage in {"ao_committed", "tail_preserved"}:
-                    drain_committed_tail_blocks.append(block)
-                else:
-                    drain_unexplained_nonzero_blocks.append(block)
-                    scheduler_faults.append(
-                        "nonzero AO during drain lacked committed-command provenance")
+        scheduler.service()
+        drain_generated_nonzero = int(np.count_nonzero(ao_timeline[count:]))
         core.drain_ao_notifications()
         after_drain = state.snapshot()
-        scheduler_stats = scheduler.stats_snapshot()
+        scheduler_stats = {"pulses_submitted": pulse_counts["submitted"],
+                           "pulses_committed": pulse_counts["committed"],
+                           "pulses_cancelled": pulse_counts["cancelled"],
+                           "pulse_committed_samples": pulse_counts["committed_samples"]}
         state.set_recording(False)
         recorder.stop_recording()
         recorder.close()
@@ -580,7 +568,7 @@ def _run_core_condition(
             and h5_input_sample_mismatches == 0
             and h5_diagnostic_source_offsets_complete
             and h5_channel_labels == ["CA3", "Cortex"]
-            and h5_channel_roles == ["CA3", "Cortex"]
+            and h5_channel_roles == ["input_1", "input_2"]
             and h5_channel_regions == ["CA3", "Cortex"]
             and h5_electrode_unit == "mV"),
         "explicit_arm_source_sample_index": explicit_arm_sample,
@@ -602,12 +590,8 @@ def _run_core_condition(
         "scheduler": scheduler_stats,
         "scheduler_generated_nonzero_samples": scheduler_generated_nonzero,
         "drain_generated_nonzero_samples": drain_generated_nonzero,
-        "drain_committed_tail_blocks": drain_committed_tail_blocks,
-        "drain_unexplained_nonzero_blocks": drain_unexplained_nonzero_blocks,
-        "scheduler_submit_rejections": submit_rejections,
+        "scheduler_submit_rejections": pulse_counts["cancelled"],
         "transition_pending_after_drain": after_drain.transition_pending,
-        "drain_steps": drain_steps,
-        "drain_barrier_pending_after_drain": scheduler_stats.get("barrier_generation") is not None,
         "fault": after_drain.fault,
         "scheduler_faults": scheduler_faults,
         "artifact_mask_sample_count": int(actual_stimulated.size),
@@ -762,10 +746,6 @@ def run_pair(output_dir: Path, *, duration_s: float = DEFAULT_DURATION_S,
             off.metrics["fault"] is None and closed.metrics["fault"] is None
             and not off.metrics["transition_pending_after_drain"]
             and not closed.metrics["transition_pending_after_drain"]
-            and not off.metrics["drain_unexplained_nonzero_blocks"]
-            and not closed.metrics["drain_unexplained_nonzero_blocks"]
-            and off.metrics["scheduler"].get("queue_depth", 0) == 0
-            and closed.metrics["scheduler"].get("queue_depth", 0) == 0
             and not off.metrics["scheduler_faults"]
             and not closed.metrics["scheduler_faults"]),
     }

@@ -137,6 +137,11 @@ instead faulted in ESN stimulation. No cause is established.
 
 ## What changed
 
+- Replay mode, the validation harness, the synthetic plant and the neural mock
+  now use the same finite-pulse output path as the rig. The continuous AO
+  scheduler and its 100 ms lead were removed, together with the lead sweep and
+  stall injection. All timing and replay results cited above were measured on
+  that earlier continuous path and need to be rerun for the current code.
 - The live runtime uses a checksummed numeric `.npz` artifact and never loads
   pickle files.
 - The ReservoirPy graph was replaced by an inference-only NumPy/Numba loop. Its

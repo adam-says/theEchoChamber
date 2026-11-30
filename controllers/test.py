@@ -37,7 +37,6 @@ class TestController:
         self,
         sample_rate_hz: float,
         *,
-        analysis_channel: int = 0,
         threshold_mv: float = 0.0,
         minimum_duration_ms: float = 10.0,
     ) -> None:
@@ -48,15 +47,12 @@ class TestController:
         """
         if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0:
             raise ValueError("sample_rate_hz must be finite and positive")
-        if analysis_channel not in (0, 1):
-            raise ValueError("analysis_channel must be 0 or 1")
         if not math.isfinite(threshold_mv):
             raise ValueError("threshold_mv must be finite")
         if not math.isfinite(minimum_duration_ms) or minimum_duration_ms <= 0:
             raise ValueError("minimum_duration_ms must be finite and positive")
 
         self.sample_rate_hz = float(sample_rate_hz)
-        self.analysis_channel = int(analysis_channel)
         self.threshold_mv = float(threshold_mv)
         self.minimum_duration_ms = float(minimum_duration_ms)
         self.required_samples = max(
@@ -96,7 +92,7 @@ class TestController:
             self._consecutive_above = 0
         self._last_sample_index = data.first_sample_index + samples.shape[1] - 1
 
-        selected = samples[self.analysis_channel]
+        selected = samples[data.analysis_channel_index]
         stimulated = (
             np.zeros(selected.size, dtype=bool)
             if data.stimulated_mask is None

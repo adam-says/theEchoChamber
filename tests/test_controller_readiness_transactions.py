@@ -32,8 +32,25 @@ def _state(settings=None):
     return state
 
 
+def test_analysis_input_change_in_preview_requires_fresh_calibration():
+    state = _state()
+    state.update_controller_calibration("rule", True)
+    state.set_armed(True)
+    with pytest.raises(ValueError, match="disarm"):
+        state.set_analysis_channel(0)
+    state.set_armed(False)
+    state.set_analysis_channel(0)
+    snapshot = state.snapshot()
+    assert snapshot.mode == "closed-loop"
+    assert snapshot.analysis_channel_index == 0
+    assert not snapshot.controller_calibrated
+    state.acknowledge_drain(snapshot.generation)
+    with pytest.raises(ValueError, match="calibration"):
+        state.set_armed(True)
+
+
 def _core(state, settings=None):
-    config = app.AppConfig(processing_block_ms=5.0, ao_target_lead_ms=100.0,
+    config = app.AppConfig(processing_block_ms=5.0,
                            controller_settings={"rule": dict(settings or _settings())})
     config.validate()
     recorder = object()  # recording is disabled in these state-boundary tests
@@ -52,7 +69,6 @@ def _input_block(config, first_sample_index):
 def _process(core, config, sample_index):
     return core.process(
         _input_block(config, sample_index), sample_index=sample_index,
-        ao_target_sample_index=sample_index + config.ao_lead_samples,
         input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
         input_labels=("CA3", "EC"), input_analysis_channel_index=1,
     )

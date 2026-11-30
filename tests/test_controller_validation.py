@@ -21,7 +21,7 @@ import echoChamber as app
 import benchmarkControllers as benchmark
 from benchmarkControllers import (
     RunMetrics, _BrowserPresenceTracker, _CountingUiHub, _Harness, _browser_connection_url,
-    _record_pulse_event_metrics, acceptance_failures, evaluate_case_acceptance,
+    acceptance_failures, evaluate_case_acceptance,
     evaluate_collection_acceptance, file_sha256,
     json_safe, parse_ui_packet, run_replay_case,
 )
@@ -33,7 +33,7 @@ from simulation import (
 )
 import tools.ni_staged_controller_test as ni_stage
 import tools.validate_controllers as validate_cli
-from controllers import ControllerAction, ControllerDiagnostics, StepResult
+from controllers import ControllerAction
 
 
 class ResponsivePlantTests(unittest.TestCase):
@@ -113,13 +113,12 @@ class ResponsivePlantTests(unittest.TestCase):
         ]
         metrics = {
             "source_samples": 1_280_000, "source_index_gap_samples": 0,
-            "skipped_source_samples": 0, "max_requested_rate_hz": 2.0,
+            "max_requested_rate_hz": 2.0,
         }
         reference = _summarize_capacity_reference(
-            plant, metrics, duration_s=64.0, lead_ms=100.0, target_z=1.0,
+            plant, metrics, duration_s=64.0, target_z=1.0,
             target_correction_mv=0.0026, max_rate_hz=2.0,
             feature_diagnostics=[{"feature_recovery_samples": 3_638}],
-            scheduler_stats={"committed_blocks": 12_820},
         )
         self.assertEqual(reference["steady_window_start_s"], 22.0)
         self.assertEqual(reference["steady_window_stop_s"], 42.0)
@@ -128,20 +127,17 @@ class ResponsivePlantTests(unittest.TestCase):
         self.assertGreater(reference["steady_reduction_margin_mv"], 0)
         self.assertTrue(reference["capacity_reference_reaches_target"])
         self.assertTrue(reference["max_request_limit_reached"])
-        self.assertEqual(reference["scheduler"]["committed_blocks"], 12_820)
 
         gapped = _summarize_capacity_reference(
             plant, {**metrics, "source_index_gap_samples": 100}, duration_s=64.0,
-            lead_ms=100.0, target_z=1.0, target_correction_mv=0.0026,
+            target_z=1.0, target_correction_mv=0.0026,
             max_rate_hz=2.0, feature_diagnostics=[{"feature_recovery_samples": 3_638}],
-            scheduler_stats={},
         )
         self.assertFalse(gapped["capacity_reference_reaches_target"])
         below_limit = _summarize_capacity_reference(
             plant, {**metrics, "max_requested_rate_hz": 1.9}, duration_s=64.0,
-            lead_ms=100.0, target_z=1.0, target_correction_mv=0.0026,
+            target_z=1.0, target_correction_mv=0.0026,
             max_rate_hz=2.0, feature_diagnostics=[{"feature_recovery_samples": 3_638}],
-            scheduler_stats={},
         )
         self.assertTrue(below_limit["steady_reduction_margin_mv"] > 0)
         self.assertFalse(below_limit["max_request_limit_reached"])
@@ -279,30 +275,13 @@ class ResponsivePlantTests(unittest.TestCase):
             disturbance_stop_s=101.0, noise_sd_mv=0.0,
         ))
         plant.next_block(0)
-        waveform = np.full(100, 0.5)
-        waveform[:10] = 0.0
-        command = app.GeneratedAoBlock(0, waveform, 0, "ao_committed")
-        plant.observe_generated_ao(command)
+        plant.observe_pulse(10)
         plant.next_block(100)
         self.assertEqual(plant.reduction_history_mv[-1], 0.0)
         plant.next_block(200)
         self.assertTrue(np.all(plant.last_reduction_samples_mv[:10] == 0.0))
         self.assertGreater(plant.last_reduction_samples_mv[10], 0.0)
         self.assertEqual(plant.command_effect_pulse_count, 1)
-
-    def test_zero_substituted_output_has_no_plant_effect(self) -> None:
-        plant = ResponsiveSyntheticPlant(PlantSettings(
-            effect_delay_ms=0.0, disturbance_start_s=100.0,
-            disturbance_stop_s=101.0, noise_sd_mv=0.0,
-        ))
-        plant.observe_generated_ao(app.GeneratedAoBlock(
-            0, np.zeros(100), 0, "zero_substituted",
-        ))
-        for first in range(0, 1_000, 100):
-            plant.next_block(first)
-        self.assertEqual(plant.generated_nonzero_samples, 0)
-        self.assertEqual(plant.command_effect_pulse_count, 0)
-        self.assertEqual(plant.reduction_mv, 0.0)
 
     def test_tracking_metrics_are_unavailable_when_runtime_fault_leaves_a_gap(self) -> None:
         settings = TRACKING_PLANT_SETTINGS
@@ -345,23 +324,23 @@ class ResponsivePlantTests(unittest.TestCase):
         self.assertLess(active["activity"]["disturbance_ca3_block_rms_mv"],
                         quiet["activity"]["disturbance_ca3_block_rms_mv"])
 
-    def test_over_lead_stall_faults_without_committing_or_simulating_missing_pulse(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            result, _ = run_responsive_case(
-                "pid", stim_enabled=True, duration_s=16.0,
-                recording_dir=Path(directory) / "stall", inject_stall_ms=150.0,
-                stall_on_first_pulse=True,
-            )
-        metrics = result["metrics"]
-        self.assertEqual(metrics["injected_stall_count"], 1)
-        self.assertGreater(metrics["requested_pulse_events"], 0)
-        self.assertGreater(metrics["ao_active_demand_misses"], 0)
-        self.assertIsNotNone(metrics["runtime_fault"])
-        self.assertEqual(metrics["pulse_commit_ids"], [])
-        self.assertEqual(result["plant_effect_pulse_count"], 0)
+
+def _run_replay_capturing_ui_channels(*args, **kwargs):
+    """Run a replay case and return the channel list from its last real UI packet."""
+    packets: list[str] = []
+    real_publish = _CountingUiHub.publish
+
+    def capture(hub, packet):
+        packets.append(packet)
+        return real_publish(hub, packet)
+
+    with patch.object(_CountingUiHub, "publish", capture):
+        result, environment = run_replay_case(*args, **kwargs)
+    return result, environment, parse_ui_packet(packets[-1]).get("channels")
+
 
 class ActualCoreBenchmarkTests(unittest.TestCase):
-    def test_benchmark_exports_float64_actuator_phase_high_water_separately_from_current_phase(self) -> None:
+    def test_actuator_float64_phase_high_water_is_separate_from_current_phase(self) -> None:
         actuator = app.PulseActuator(refractory_s=0.0)
         actuator.arm()
         actuator.process(
@@ -391,17 +370,15 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
         metrics = RunMetrics(
             case_id="phase-fixture", source_name="fixture", controller="pid",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0,
+            deadline_ms=5.0,
+            actuator_rate_phase_reset_count=int(actuator.rate_phase_reset_count),
         )
-        phase = benchmark._capture_actuator_rate_phase(metrics, actuator)
         exported = json.loads(json.dumps(benchmark.json_safe(asdict(metrics)), allow_nan=False))
 
-        self.assertGreaterEqual(phase["reset_count"], 1)
-        self.assertGreater(phase["high_water"], phase["final"])
-        self.assertEqual(phase["final"], 0.0)
-        self.assertEqual(exported["actuator_rate_phase_high_water"], phase["high_water"])
-        self.assertEqual(exported["actuator_rate_phase_reset_count"], phase["reset_count"])
-        self.assertEqual(exported["actuator_rate_phase_final"], phase["final"])
+        self.assertGreaterEqual(actuator.rate_phase_reset_count, 1)
+        self.assertGreater(actuator.rate_phase_high_water, actuator.rate_phase)
+        self.assertEqual(actuator.rate_phase, 0.0)
+        self.assertEqual(exported["actuator_rate_phase_reset_count"], actuator.rate_phase_reset_count)
 
     def test_canonical_replay_labels_and_roles_survive_into_recording_header(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -420,14 +397,13 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                 dataset.attrs["channel_roles"] = np.asarray(["CA3", "Cortex"], dtype=text)
                 dataset.attrs["channel_regions"] = np.asarray(["CA3", "EC"], dtype=text)
             recording_dir = Path(directory) / "out"
-            result, environment = run_replay_case(
+            result, environment, ui_channels = _run_replay_capturing_ui_channels(
                 trace, "rule", limit_seconds=0.25, paced=True, recording_dir=recording_dir,
             )
             self.assertTrue(result.recording_completed)
             self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("CA3", "EC"))
             self.assertEqual(environment["config"]["analysis_channel_index"], 0)
-            self.assertEqual(environment["ui_channel_mapping"],
-                             {"channels": ["CA3", "EC"]})
+            self.assertEqual(ui_channels, ["CA3", "EC"])
             with h5py.File(environment["recording_file"], "r") as recorded:
                 channel_data = recorded["signals/electrode_mV"]
                 self.assertEqual([x.decode() if isinstance(x, bytes) else str(x)
@@ -456,17 +432,16 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                 dataset.attrs["channel_labels"] = np.asarray(["EC", "CA3"], dtype=text)
                 dataset.attrs["channel_roles"] = np.asarray(["Cortex", "CA3"], dtype=text)
                 dataset.attrs["channel_regions"] = np.asarray(["EC", "CA3"], dtype=text)
-            result, environment = run_replay_case(
+            result, environment, ui_channels = _run_replay_capturing_ui_channels(
                 trace, "rule", limit_seconds=0.25, paced=True,
                 recording_dir=Path(directory) / "out",
             )
         self.assertTrue(result.recording_completed)
         self.assertEqual(tuple(environment["config"]["electrode_labels"]), ("EC", "CA3"))
         self.assertEqual(environment["config"]["analysis_channel_index"], 0)
-        self.assertEqual(environment["ui_channel_mapping"],
-                         {"channels": ["EC", "CA3"]})
+        self.assertEqual(ui_channels, ["EC", "CA3"])
 
-    def test_short_benchmark_uses_recorder_ui_and_shared_ao_scheduler(self) -> None:
+    def test_short_benchmark_uses_recorder_ui_and_finite_pulse_ao(self) -> None:
         trace = Path(app.__file__).resolve().parent / "sample" / "test_AI0_AI1.h5"
         with tempfile.TemporaryDirectory() as directory:
             for controller in ("rule", "pid", "esn"):
@@ -476,7 +451,6 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                         recording_dir=Path(directory) / controller,
                     )
                     self.assertEqual(result.processed_blocks, 50)
-                    self.assertTrue(result.recording_active)
                     self.assertTrue(result.recording_completed)
                     self.assertEqual(result.recording_committed_samples, 5_000)
                     self.assertIn("recorder_submit", result.component_timings_ms)
@@ -484,13 +458,10 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
                                   result.component_timings_ms)
                     self.assertGreater(result.ui_packets_submitted, 0)
                     self.assertGreater(result.ui_packets_consumed, 0)
-                    self.assertGreater(environment["ao_scheduler"]["committed_blocks"], 30)
-                    self.assertTrue(result.ao_drain_complete)
+                    self.assertEqual(result.ao_pulses_unresolved, 0)
                     self.assertFalse(result.physical_pulse_claims)
-                    self.assertEqual(result.recorder_backpressure_policy, "disabled_for_paced")
                     self.assertEqual(result.recorder_backpressure_wait_count, 0)
                     self.assertGreaterEqual(result.process_thread_cpu_max_ms, 0.0)
-                    self.assertGreaterEqual(result.process_cpu_max_ms, 0.0)
                     recording = Path(environment["recording_file"])
                     self.assertTrue(recording.is_file())
                     with h5py.File(recording, "r") as h5:
@@ -529,11 +500,9 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
         self.assertEqual(result.source_index_gap_samples, 0)
         self.assertEqual(result.recording_committed_samples, 5_000)
         self.assertTrue(result.recording_completed)
-        self.assertEqual(result.recorder_backpressure_policy, "bounded_queue_wait_between_blocks")
         self.assertGreater(result.recorder_backpressure_wait_count, 0)
         self.assertGreater(result.recorder_backpressure_wait_ms, 0.0)
-        self.assertLessEqual(result.recorder_backpressure_max_backlog, 8)
-        self.assertEqual(result.ao_generated_sample_count, 7_400)
+        self.assertLessEqual(result.recorder_max_backlog, 8)
         self.assertEqual(environment["config"]["logger_queue_blocks"], 8)
 
 
@@ -584,10 +553,10 @@ class BenchmarkGateTests(unittest.TestCase):
         return RunMetrics(
             case_id="coverage-fixture", source_name="fixture", controller="rule",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0,
+            deadline_ms=5.0,
             source_samples=samples, processed_blocks=blocks, duration_source_s=seconds,
             process_p99_ms=1.0, process_max_ms=2.0,
-            ao_drain_complete=True, recording_completed=True,
+            recording_completed=True,
             recording_committed_samples=samples,
             ui_packets_submitted=1, ui_packets_consumed=1,
         )
@@ -752,7 +721,7 @@ class BenchmarkGateTests(unittest.TestCase):
         invalid = RunMetrics(
             case_id="known-invalid", source_name="fixture", controller="rule",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0, processed_blocks=10,
+            deadline_ms=5.0, processed_blocks=10,
             process_p99_ms=2.75, process_max_ms=5.1, deadline_exceeded_blocks=1,
         )
         failures = acceptance_failures(invalid)
@@ -764,7 +733,7 @@ class BenchmarkGateTests(unittest.TestCase):
         invalid = RunMetrics(
             case_id="gate-fixture", source_name="fixture", controller="rule",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0, processed_blocks=1,
+            deadline_ms=5.0, processed_blocks=1,
             process_p99_ms=3.0, process_max_ms=5.2, deadline_exceeded_blocks=1,
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -810,7 +779,7 @@ class BenchmarkGateTests(unittest.TestCase):
         completed = RunMetrics(
             case_id="first-case", source_name="fixture", controller="rule",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0, processed_blocks=1,
+            deadline_ms=5.0, processed_blocks=1,
         )
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(validate_cli, "run_replay_case",
@@ -838,167 +807,42 @@ class BenchmarkGateTests(unittest.TestCase):
 
 
 class RuntimeHealthMetricsTests(unittest.TestCase):
-    def test_harness_routes_typed_pulse_ranges_and_counts_commits_idempotently(self) -> None:
-        class RecorderCapture:
-            def __init__(self):
-                self.blocks = []
-                self.stages = []
-
-            def submit(self, block):
-                self.blocks.append(block)
-
-            def record_action_stage(self, **stage):
-                self.stages.append(stage)
-
-        class QuietCore(app.ProcessingCore):
-            def _publish_ui(self, *args, **kwargs):
-                pass
-
-        class TwoPulseController:
-            def reset(self, keep_calibration: bool = False):
-                pass
-
-            def drain(self):
-                pass
-
-            def step(self, inp):
-                requests = {800: (880,), 10_800: (10_880,)}.get(inp.first_sample_index, ())
-                return StepResult(
-                    ControllerAction(kind="pulse_events", pulse_sample_indices=requests),
-                    ControllerDiagnostics(
-                        "rule", True, True, 0.0, 0.0, 1.0, 0.0, 3.0, 0.0, 0.0,
-                        "ready", inp.generation,
-                    ),
-                )
-
-        config = app.AppConfig(processing_block_ms=5.0, ao_target_lead_ms=100.0)
-        config.validate()
-        state = app.RuntimeState(
-            esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
-            pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
-            controller_ready={"esn": False, "rule": True, "pid": True},
-        )
-        state.set_stim("threshold_pulse", 0.5)
-        state.set_mode("closed-loop")
-        state.acknowledge_drain(state.snapshot().generation)
-        state.update_controller_calibration("rule", True)
-        state.set_armed(True)
-        state.set_recording(True)
-        recorder = RecorderCapture()
-        core = QuietCore(config, state, app.EsnRuntime(None, config), recorder,
-                         object(), None, app.Telemetry())
-        core.controllers["rule"] = TwoPulseController()
-
+    def test_committed_pulse_samples_are_counted_once_per_pulse(self) -> None:
+        enqueued, onsets = [], []
         harness = _Harness.__new__(_Harness)
-        harness.state, harness.recorder, harness.core = state, recorder, core
-        harness.pulse_commit_samples = 0
-        harness._pulse_commit_ids = set()
-        harness._pulse_commit_ranges = benchmark._CommittedAoRangeCounter()
-        harness._pulse_commit_lock = threading.Lock()
-        scheduler = harness._create_scheduler(config)
-        admitted_shapes = []
-
-        def process_source(source_index: int, *, expected_accepted: bool = True):
-            _, safe, _, reason = core.process(
-                np.zeros((2, config.chunk_size), dtype=np.float64), sample_index=source_index,
-                ao_target_sample_index=source_index + config.ao_lead_samples,
-                input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
-                input_labels=("CA3", "EC"), input_analysis_channel_index=1,
-            )
-            self.assertIsNone(reason)
-            admitted_shapes.extend((source_index, plan.pulse_id, plan.waveform_v.size,
-                                    plan.target_onset_sample_index)
-                                   for plan in core.last_admitted_pulse_plans)
-            target = source_index // config.chunk_size + config.ao_lead_chunks
-            accepted = scheduler.submit(target, safe.reshape(-1), core.last_processed_generation,
-                                        core.last_pulse_events, core.last_admitted_pulse_plans)
-            self.assertEqual(accepted, expected_accepted)
-
-        for source_index in range(0, 10_800, config.chunk_size):
-            process_source(source_index)
-            scheduler.advance()
-
-        # The first pulse has committed at its original target. Source block
-        # 900 has also sent its cumulative local-account ACK through the harness
-        # binding and the scheduler has serviced that queue.
-        self.assertEqual(scheduler.stats_snapshot()["pulse_committed_samples"], 100)
-        self.assertGreater(harness.pulse_commit_samples, 0)
-        self.assertEqual(len(harness._pulse_commit_ids), 1)
-        self.assertTrue(scheduler._local_account_queue.empty())
-
-        process_source(10_800)
-        state.fault("deterministic cancellation after second pulse admission")
-        scheduler.advance()
-        source_index_at_eof = core.sample_index
-        recorder_blocks_at_eof = len(recorder.blocks)
-        self.assertFalse(any(stage.get("stage") == "ao_cancelled"
-                             and stage.get("request_id") == "g2-p2"
-                             for stage in recorder.stages))
-        harness._flush_final_core_notifications()
-        eof_cancel_rows = [stage for stage in recorder.stages
-                           if stage.get("stage") == "ao_cancelled"
-                           and stage.get("request_id") == "g2-p2"]
-        self.assertTrue(eof_cancel_rows)
-        self.assertEqual(core.sample_index, source_index_at_eof)
-        self.assertEqual(len(recorder.blocks), recorder_blocks_at_eof)
-
-        by_pulse = {}
-        for stage in recorder.stages:
-            request_id = stage.get("request_id")
-            if request_id:
-                by_pulse.setdefault(request_id, []).append(stage)
-        self.assertEqual(len(by_pulse), 2)
-        all_stages = [stage for values in by_pulse.values() for stage in values
-                      if "range_end_sample_index" in stage]
-        statuses = {stage["stage"] for stage in all_stages}
-        self.assertIn("ao_reserved", statuses)
-        self.assertIn("ao_commit", statuses)
-        self.assertIn("ao_cancelled", statuses)
-        committed = [stage for stage in all_stages if stage["stage"] == "ao_commit"]
-        self.assertEqual(admitted_shapes, [(800, "g2-p1", 100, 2_880),
-                                           (10_800, "g2-p2", 100, 12_880)])
-        self.assertEqual(sum(stage["range_end_sample_index"] - stage["sample_index"]
-                             for stage in committed), 100,
-                         (committed, admitted_shapes, scheduler.stats_snapshot()))
-        committed_ranges = {(stage["sample_index"], stage["range_end_sample_index"])
-                            for stage in committed}
-        self.assertEqual(committed_ranges, {(2_880, 2_900), (2_900, 2_980)})
-        reserved_ranges = {(stage["sample_index"], stage["range_end_sample_index"])
-                           for stage in all_stages if stage["stage"] == "ao_reserved"}
-        self.assertEqual(reserved_ranges, committed_ranges)
-        cancelled = [stage for stage in all_stages if stage["stage"] == "ao_cancelled"]
-        self.assertEqual({(stage["sample_index"], stage["range_end_sample_index"])
-                          for stage in cancelled}, {(12_880, 12_900), (12_900, 12_980)})
-        self.assertTrue(all(stage["sample_index"] < stage["range_end_sample_index"]
-                            for stage in all_stages))
-        self.assertTrue(all(stage["controller"] == "rule" for stage in all_stages))
-        self.assertEqual(harness.pulse_commit_samples, 100,
-                         (scheduler.stats_snapshot(), recorder.stages, core.last_pulse_events,
-                          admitted_shapes))
-
-    def test_committed_ao_range_counter_is_idempotent_and_bounded(self) -> None:
-        counter = benchmark._CommittedAoRangeCounter()
-        self.assertEqual(counter.add("pulse", 100, 140), 40)
-        self.assertEqual(counter.add("pulse", 100, 140), 0)
-        self.assertEqual(counter.add("pulse", 120, 150), 10)
-        self.assertEqual(counter.add("pulse", 110, 140), 0)
-        for index in range(513):
-            counter.add(f"p{index}", index * 100, index * 100 + 1)
-        self.assertEqual(counter.add("pulse", 100, 140), 0)
-        self.assertEqual(counter._committed_through, 51_201)
+        harness._pulse_lock = threading.Lock()
+        harness._terminal, harness._commit_ids = {}, set()
+        harness.metrics = RunMetrics(
+            case_id="commit-fixture", source_name="fixture", controller="rule",
+            sample_rate_hz=20_000, block_samples=100, block_ms=5.0, deadline_ms=5.0,
+        )
+        harness.on_pulse = onsets.append
+        harness.core = type("Core", (), {"enqueue_ao_outcome": lambda self, outcome: enqueued.append(outcome)})()
+        committed = app.PulseAoOutcome("g1-p1", 1, 880, 980, "committed", "", 880, 880, 900, "rule")
+        harness._publish_outcome(app.PulseAoOutcome("g1-p1", 1, 880, 980, "reserved", "", 880, 880, 900, "rule"))
+        harness._publish_outcome(committed)
+        harness._publish_outcome(committed)
+        self.assertEqual(harness.metrics.pulse_commit_samples, 100)
+        self.assertEqual(harness._commit_ids, {"g1-p1"})
+        self.assertEqual(harness._terminal, {"g1-p1": "committed"})
+        self.assertEqual(onsets, [880])
+        self.assertEqual(len(enqueued), 3)
 
     def test_proposed_pulses_include_rejections_and_gate_categorizes_all(self) -> None:
         metrics = RunMetrics(
             case_id="pulse-categories", source_name="fixture", controller="pid",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0,
+            deadline_ms=5.0,
         )
-        seen: set[str] = set()
+        harness = _Harness.__new__(_Harness)
+        harness.metrics, harness._seen_events = metrics, set()
         Event = type("Event", (), {})
         accepted, rejected = Event(), Event()
         accepted.pulse_id, accepted.status = "p1", "rendered_for_ao"
         rejected.pulse_id, rejected.status = "p2", "rejected_refractory"
-        _record_pulse_event_metrics(metrics, seen, [accepted, rejected, accepted])
+        harness.core = type("Core", (), {})()
+        harness.core.last_pulse_events = [accepted, rejected, accepted]
+        harness._record_pulse_events()
         self.assertEqual(metrics.requested_pulse_events, 2)
         self.assertEqual(metrics.pulse_request_ids, ["p1", "p2"])
         self.assertEqual(metrics.rendered_pulse_events, 1)
@@ -1009,7 +853,8 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
 
         unknown = Event()
         unknown.pulse_id, unknown.status = "p3", "new_status"
-        _record_pulse_event_metrics(metrics, seen, [unknown])
+        harness.core.last_pulse_events = [unknown]
+        harness._record_pulse_events()
         self.assertEqual(metrics.unclassified_pulse_events, 1)
         self.assertTrue(any("categorized as rendered or rejected" in failure
                             for failure in acceptance_failures(metrics)))
@@ -1019,53 +864,58 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
             backlog = 6
             error = None
 
+        class FastClock:
+            now = 0.0
+
+            def perf_counter(self) -> float:
+                self.now += 10.0
+                return self.now
+
+            def sleep(self, _seconds: float) -> None:
+                pass
+
         harness = _Harness.__new__(_Harness)
         harness.paced = False
         harness.recorder = StalledRecorder()
         harness.config = type("Config", (), {"logger_queue_blocks": 8})()
         harness.progress_path = None
-        harness.metrics = type("Metrics", (), {
-            "recorder_backpressure_threshold_blocks": 6,
-            "recorder_backpressure_wait_count": 0,
-            "recorder_backpressure_wait_ms": 0.0,
-            "recorder_backpressure_max_backlog": 0,
-            "recorder_backpressure_policy": "bounded_queue_wait_between_blocks",
-        })()
+        harness.metrics = RunMetrics(
+            case_id="backpressure", source_name="fixture", controller="rule",
+            sample_rate_hz=20_000, block_samples=100, block_ms=5.0, deadline_ms=5.0,
+        )
 
-        with patch.object(_Harness, "UNPACED_RECORDER_NO_PROGRESS_TIMEOUT_S", 0.01):
+        with patch.object(benchmark, "time", FastClock()):
             with self.assertRaisesRegex(
                 TimeoutError,
-                r"source_sample_index=500, queue_depth=6, queue_capacity_blocks=8, threshold_blocks=6",
+                r"queue_depth=6, queue_capacity_blocks=8, threshold_blocks=6",
             ):
-                harness._wait_for_unpaced_recorder_capacity(500)
+                harness._wait_for_recorder()
         self.assertEqual(harness.metrics.recorder_backpressure_wait_count, 1)
         self.assertGreater(harness.metrics.recorder_backpressure_wait_ms, 0.0)
-        self.assertEqual(harness.metrics.recorder_backpressure_max_backlog, 6)
 
     def test_browser_disconnect_then_reconnect_still_fails_presence_gate(self) -> None:
         tracker = _BrowserPresenceTracker()
-        tracker.observe(True, 100)
-        tracker.observe(False, 200)
-        tracker.observe(True, 300)
-        presence = tracker.snapshot(400)
+        tracker.observe(True)
+        tracker.observe(False)
+        tracker.observe(True)
+        presence = tracker.snapshot()
 
         summary = RunMetrics(
             case_id="browser-reconnect", source_name="fixture", controller="rule",
             sample_rate_hz=20_000, block_samples=100, block_ms=5.0,
-            ao_lead_ms=100.0, deadline_ms=5.0, processed_blocks=1,
+            deadline_ms=5.0, processed_blocks=1,
             browser_ui_required=True, browser_connected=presence["ever_connected"],
             browser_disconnect_count=presence["disconnect_count"],
             browser_disconnected_duration_ms=presence["disconnected_duration_ms"],
             browser_connected_at_finish=presence["connected_at_finish"],
-            browser_disconnect_open_at_finish=presence["disconnect_open_at_finish"],
-            ao_drain_complete=True, recording_completed=True,
+            recording_completed=True,
             recording_committed_samples=100, source_samples=100,
             ui_packets_submitted=1, ui_packets_consumed=1,
         )
         failures = acceptance_failures(summary)
         self.assertTrue(summary.browser_connected_at_finish)
         self.assertEqual(summary.browser_disconnect_count, 1)
-        self.assertAlmostEqual(summary.browser_disconnected_duration_ms, 0.0001)
+        self.assertGreater(summary.browser_disconnected_duration_ms, 0.0)
         self.assertIn("required browser UI disconnected during the run", failures)
 
     def test_hub_counts_external_page_separately_from_internal_consumer(self) -> None:
@@ -1084,9 +934,13 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
     def test_recorder_close_failure_does_not_skip_other_abort_cleanup(self) -> None:
         harness = _Harness.__new__(_Harness)
         calls: list[str] = []
-        harness._stop_ao_clock = lambda: calls.append("ao")
-        harness._ao_clock_thread = None
-        harness._pending_ao_shutdown_error = None
+        harness._closed = False
+        harness.started_at = None
+        harness.paced = False
+        harness.scheduler = type("Scheduler", (), {
+            "service": lambda self: None,
+            "stop": lambda self: calls.append("ao"),
+        })()
         harness.state = type("State", (), {
             "set_armed": lambda self, value: calls.append("disarm"),
             "set_recording": lambda self, value: calls.append("recording"),
@@ -1102,22 +956,27 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
 
         harness.recorder = Recorder()
         harness.core = type("Core", (), {
+            "_ui_jobs": __import__("queue").Queue(),
             "drain_ao_notifications": lambda self: calls.append("drain-core"),
             "close_ui": lambda self: calls.append("core-ui"),
         })()
+        harness.ui_consumed_count = 0
+        harness.hub = type("Hub", (), {"publish_count": 0})()
         harness._run_on_loop = lambda awaitable: calls.append("ui-transport")
         harness._stop_ui_transport = lambda: "mock transport shutdown"
         harness.loop = asyncio.new_event_loop()
         harness.loop_thread = threading.Thread(target=harness.loop.run_forever, daemon=True)
         harness.loop_thread.start()
-        harness.metrics = type("Metrics", (), {"case_id": "cleanup-test"})()
+        harness.metrics = RunMetrics(
+            case_id="cleanup-test", source_name="fixture", controller="rule",
+            sample_rate_hz=20_000, block_samples=100, block_ms=5.0, deadline_ms=5.0,
+        )
         harness.progress_path = None
         harness._gc_callback = lambda *args: None
         gc.callbacks.append(harness._gc_callback)
-        harness._gc_callback_registered = True
 
         try:
-            cleanup_errors = harness.abort()
+            harness.abort()
         finally:
             if harness._gc_callback in gc.callbacks:
                 gc.callbacks.remove(harness._gc_callback)
@@ -1126,7 +985,7 @@ class RuntimeHealthMetricsTests(unittest.TestCase):
                 harness.loop_thread.join(timeout=1)
                 harness.loop.close()
 
-        self.assertIn("close recorder: RuntimeError: writer did not stop", cleanup_errors)
+        self.assertTrue(any("RuntimeError: writer did not stop" in note for note in harness.metrics.notes))
         self.assertEqual(calls, [
             "disarm", "ao", "drain-core", "recording", "stop-recorder",
             "close-recorder", "core-ui", "ui-transport",
