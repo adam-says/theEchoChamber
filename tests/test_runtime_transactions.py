@@ -71,9 +71,11 @@ def test_actuator_exposes_phase_high_water_and_real_reset_count_without_changing
         first_sample_index=0, sample_count=100, sample_rate_hz=1_000.0,
         armed=True, validity_mask=valid, amplitude_v=0.5, generation=1,
     )
-    assert first.rendered_count == 0
-    assert actuator.rate_phase == pytest.approx(0.1)
-    assert actuator.rate_phase_high_water == pytest.approx(0.1)
+    # With no earlier pulse, a new burst fires on its first sample.
+    assert first.rendered_count == 1
+    assert [plan.source_onset_sample_index for plan in first.pulse_plans] == [0]
+    assert actuator.rate_phase == pytest.approx(0.0995)
+    assert actuator.rate_phase_high_water == pytest.approx(1.0995)
     assert actuator.rate_phase_reset_count == 0
 
     actuator.process(
@@ -83,7 +85,26 @@ def test_actuator_exposes_phase_high_water_and_real_reset_count_without_changing
     )
     assert actuator.rate_phase == 0.0
     assert actuator.rate_phase_reset_count == 1
-    assert actuator.rate_phase_high_water == pytest.approx(0.1)
+    assert actuator.rate_phase_high_water == pytest.approx(1.0995)
+
+
+def test_flickering_rate_request_starts_bursts_without_exceeding_the_rate():
+    """PID output that drops to zero between updates must still produce pulses, never closer than 1/rate."""
+    actuator = PulseActuator(refractory_s=0.0)
+    actuator.arm()
+    fs, block, rate = 20_000.0, 100, 2.0
+    onsets = []
+    for index in range(400):  # 2 s of 5 ms blocks, rate on every other block
+        result = actuator.process(
+            ControllerAction(kind="pulse_rate", requested_rate_hz=rate if index % 2 == 0 else 0.0),
+            first_sample_index=index * block, sample_count=block, sample_rate_hz=fs,
+            armed=True, validity_mask=np.ones(block, dtype=bool), amplitude_v=0.5, generation=1,
+            enforce_sample_interval=False,
+        )
+        onsets += [plan.source_onset_sample_index for plan in result.pulse_plans]
+    assert onsets[0] == 0
+    assert len(onsets) >= 3
+    assert min(np.diff(onsets)) >= fs / rate
 
 
 def test_ui_diagnostics_serialize_as_strict_json_during_calibration():

@@ -114,6 +114,7 @@ class PulseActuator:
         self.rate_phase = 0.0
         self.rate_phase_high_water = 0.0
         self.rate_phase_reset_count = 0
+        self._rate_burst_active = False
         self.last_onset: int | None = None
         self._ids = count(1)
         self._pulses: dict[str, _Pulse] = {}
@@ -136,6 +137,7 @@ class PulseActuator:
         if self.rate_phase != 0.0:
             self.rate_phase_reset_count += 1
         self.rate_phase = 0.0
+        self._rate_burst_active = False
 
     def cancel_uncommitted(self) -> tuple[str, ...]:
         """Return candidate IDs while retaining state until scheduler cancellation is authoritative."""
@@ -403,10 +405,21 @@ class PulseActuator:
             else:
                 increments = rate / sample_rate_hz
                 phase_before = self.rate_phase
+                if not self._rate_burst_active:
+                    # A new burst gets credit for the time since the last onset, capped just
+                    # below one pulse: it fires at once after a long pause, never sooner than
+                    # 1/rate after the previous pulse, and never repays time spent at rate 0.
+                    elapsed = (first_sample_index - self.last_onset if self.last_onset is not None
+                               else float("inf"))
+                    # Phase after sample j has had j + 1 increments, so credit elapsed - 1 samples.
+                    phase_before = min(1.0 - increments / 2, max(0.0, (elapsed - 1) * increments))
+                    self._rate_burst_active = True
                 phase = phase_before + increments * np.arange(1, sample_count + 1, dtype=np.float64)
                 if phase.size:
                     self.rate_phase_high_water = max(self.rate_phase_high_water, float(np.max(phase)))
-                crossings = np.flatnonzero(np.floor(phase) > np.floor(phase - increments))
+                # Compare with the previous sample's phase, not phase - increments: the
+                # subtraction can round below an integer again and count one crossing twice.
+                crossings = np.flatnonzero(np.floor(phase) > np.floor(np.r_[phase_before, phase[:-1]]))
                 requests = [first_sample_index + int(i) for i in crossings]
                 self.rate_phase = float(phase[-1] % 1.0) if sample_count else phase_before
         else:

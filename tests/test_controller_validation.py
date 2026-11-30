@@ -349,9 +349,9 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
             armed=True, validity_mask=np.ones(10_000, dtype=bool), amplitude_v=0.25,
             generation=0,
         )
-        # A full-cycle crossing wraps the live phase to zero. The diagnostic
+        # The burst fires at once and then wraps the live phase. The diagnostic
         # must retain the pre-modulo peak from the actual float64 actuator.
-        self.assertEqual(actuator.rate_phase, 0.0)
+        self.assertAlmostEqual(actuator.rate_phase, 1.0 - 5e-5)
         self.assertGreaterEqual(actuator.rate_phase_high_water, 1.0 - 1e-12)
         actuator.process(
             ControllerAction(kind="pulse_rate", requested_rate_hz=2.0),
@@ -359,7 +359,7 @@ class ActualCoreBenchmarkTests(unittest.TestCase):
             armed=True, validity_mask=np.ones(1_000, dtype=bool), amplitude_v=0.25,
             generation=0,
         )
-        self.assertAlmostEqual(actuator.rate_phase, 0.1)
+        self.assertAlmostEqual(actuator.rate_phase, 0.1 - 5e-5)
         actuator.process(
             ControllerAction(kind="pulse_rate", requested_rate_hz=0.0),
             first_sample_index=11_000, sample_count=100, sample_rate_hz=20_000,
