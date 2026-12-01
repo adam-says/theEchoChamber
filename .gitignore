@@ -15,9 +15,11 @@ htmlcov/
 .venv*/
 venv/
 env/
+brag-output/
 
 # Recorded experimental data and incomplete writes
 recordings/
+docs/validation/*/raw/
 *.h5.partial
 *.abf
 

@@ -1,0 +1,13 @@
+Firing 1.0 V, 5.0 ms pulses on Dev2/ao0; watching ai7. Isolator must be disconnected from tissue.
+
+finite / USB transfer default: 100 fired, 99 seen on ai7
+  round trip (newest AI sample -> edge)  median  32.10  p95  33.10  max  33.40 ms  (n=99)
+  host call that fires the pulse         median  17.65  p95  18.21  max  18.51 ms  (n=100)
+  measured pulse width                   median   5.00  p95   5.00  max   5.00 ms  (n=100)
+
+on_demand / USB transfer default: 100 fired, 99 seen on ai7
+  round trip (newest AI sample -> edge)  median  17.85  p95  18.85  max  19.20 ms  (n=99)
+  host call that fires the pulse         median   4.62  p95   5.07  max   5.27 ms  (n=100)
+  measured pulse width                   median  15.15  p95  15.85  max  16.50 ms  (n=100)
+
+[exited with code 0]

@@ -3326,13 +3326,21 @@ class RealDaq(BaseDaq):
                 # NI sessions can restart while the core and recorder stay alive.
                 sample_index = session_first_index
                 buffer = np.empty((len(self.config.physical_ai_channels), self.config.chunk_size), dtype=np.float64)
+                read_timeout_s = max(1.0, 4 * self.config.chunk_size / self.config.sample_rate)
                 try:
                     while not reader_stop.is_set() and self.state.snapshot().running:
                         started = time.perf_counter_ns()
+                        # A blocking read wakes ~10 ms (up to ~18 ms) after the samples reach host
+                        # memory on the USB-6343; polling the count reads them as soon as they land.
+                        # Costs one busy CPU core. The timeout below still applies if data stops.
+                        poll_until = time.monotonic() + read_timeout_s
+                        while (read_task.in_stream.avail_samp_per_chan < self.config.chunk_size
+                               and time.monotonic() < poll_until and not reader_stop.is_set()):
+                            time.sleep(0)
                         reader.read_many_sample(
                             buffer,
                             number_of_samples_per_channel=self.config.chunk_size,
-                            timeout=max(1.0, 4 * self.config.chunk_size / self.config.sample_rate),
+                            timeout=read_timeout_s,
                         )
                         received_ns = time.perf_counter_ns()
                         unread_samples = (int(read_task.in_stream.avail_samp_per_chan)

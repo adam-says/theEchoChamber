@@ -1,0 +1,21 @@
+20261201_152310_baseline_blockingread_10ms.h5: 60.5 s at 20000 Hz, 605 input pulses, 604 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=604   median=  42.35  p5=  34.41  p95=  50.56  max=  65.15 ms
+  input pulses with no output within 500 ms: 1
+  recorded AO command pulses: 605
+  recorded command -> output edge    n=604   median=  41.40  p5=  33.47  p95=  49.61  max=  64.20 ms
+
+Per pulse (605 committed in the recording, 604 matched to an edge):
+  decision sample -> output edge     n=604   median=  41.40  p5=  33.47  p95=  49.61  max=  64.20 ms
+  newest sample seen -> output edge  n=604   median=  38.33  p5=  30.42  p95=  46.52  max=  61.05 ms
+  stage counts: {'ao_commit': 605, 'ao_reserved': 605, 'committed_tail_rendered': 605, 'rendered_for_ao': 605}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=605   median=   0.31  p5=   0.13  p95=   1.87  max=  12.48 ms
+  processing -> pulse submitted      n=605   median=   2.87  p5=   1.47  p95=   5.31  max=  12.66 ms
+  submitted -> AO worker picked      n=605   median=   0.40  p5=   0.19  p95=   0.86  max=   5.06 ms
+  worker picked -> NI start call     n=605   median=   0.11  p5=   0.05  p95=   0.18  max=   0.27 ms
+  NI start call duration             n=605   median=  13.26  p5=   9.30  p95=  19.19  max=  45.28 ms
+  AI read -> NI start returned       n=605   median=  17.53  p5=  14.64  p95=  24.01  max=  51.62 ms

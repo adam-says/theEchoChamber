@@ -1,0 +1,21 @@
+20261201_141949_echo.h5: 86.8 s at 20000 Hz, 434 input pulses, 434 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=434   median=  58.33  p5=  45.53  p95=  71.05  max= 126.55 ms
+  input pulses with no output within 500 ms: 0
+  recorded AO command pulses: 434
+  recorded command -> output edge    n=434   median=  48.38  p5=  35.58  p95=  61.10  max= 116.60 ms
+
+Per pulse (434 committed in the recording, 434 matched to an edge):
+  decision sample -> output edge     n=434   median=  48.38  p5=  35.58  p95=  61.10  max= 116.60 ms
+  newest sample seen -> output edge  n=434   median=  39.05  p5=  26.28  p95=  51.75  max= 107.25 ms
+  stage counts: {'ao_commit': 434, 'ao_reserved': 434, 'rendered_for_ao': 434}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=441   median=   0.51  p5=   0.24  p95=   4.36  max=  41.50 ms
+  processing -> pulse submitted      n=441   median=   4.01  p5=   2.86  p95=   6.50  max=  15.90 ms
+  submitted -> AO worker picked      n=441   median=   0.57  p5=   0.34  p95=   1.27  max=   7.92 ms
+  worker picked -> NI start call     n=441   median=   0.16  p5=   0.11  p95=   0.26  max=   0.55 ms
+  NI start call duration             n=441   median=  15.62  p5=  10.29  p95=  24.16  max=  36.22 ms
+  AI read -> NI start returned       n=441   median=  21.55  p5=  16.07  p95=  30.81  max=  94.36 ms

@@ -1,0 +1,21 @@
+20261201_152719_pollread_2ms.h5: 58.0 s at 20000 Hz, 580 input pulses, 556 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=556   median=  51.50  p5=   5.39  p95=  95.05  max=  99.90 ms
+  input pulses with no output within 500 ms: 1
+  recorded AO command pulses: 580
+  recorded command -> output edge    n=579   median=  53.35  p5=   5.29  p95= 115.28  max= 167.70 ms
+
+Per pulse (580 committed in the recording, 579 matched to an edge):
+  decision sample -> output edge     n=579   median=  53.35  p5=   5.29  p95= 115.28  max= 167.70 ms
+  newest sample seen -> output edge  n=579   median=  52.15  p5=   4.09  p95= 114.08  max= 166.35 ms
+  stage counts: {'ao_commit': 580, 'ao_reserved': 580, 'committed_tail_rendered': 1160, 'rendered_for_ao': 580}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=585   median= 114.46  p5=   3.33  p95= 204.26  max= 249.92 ms
+  processing -> pulse submitted      n=585   median=   2.20  p5=   1.14  p95=   4.25  max=   5.23 ms
+  submitted -> AO worker picked      n=585   median=   0.32  p5=   0.14  p95=   2.19  max=  21.16 ms
+  worker picked -> NI start call     n=585   median=   0.10  p5=   0.05  p95=   0.17  max=   0.21 ms
+  NI start call duration             n=585   median=  16.55  p5=   8.61  p95=  23.16  max=  29.80 ms
+  AI read -> NI start returned       n=585   median= 131.42  p5=  22.02  p95= 226.64  max= 265.97 ms
