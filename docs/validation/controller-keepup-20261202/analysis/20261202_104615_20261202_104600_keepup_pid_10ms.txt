@@ -1,0 +1,21 @@
+20261202_104615_20261202_104600_keepup_pid_10ms.h5: 181.0 s at 20000 Hz, 353512 input pulses, 70 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=70    median=   0.18  p5=   0.00  p95=   1.75  max=   7.20 ms
+  input pulses with no output within 500 ms: 256274
+  recorded AO command pulses: 70
+  recorded command -> output edge    n=70    median=  32.35  p5=  26.51  p95=  39.57  max=  40.65 ms
+
+Per pulse (70 committed in the recording, 70 matched to an edge):
+  decision sample -> output edge     n=70    median=  32.35  p5=  26.51  p95=  39.57  max=  40.65 ms
+  newest sample seen -> output edge  n=70    median=  22.40  p5=  16.56  p95=  29.62  max=  30.70 ms
+  stage counts: {'ao_commit': 70, 'ao_reserved': 70, 'rendered_for_ao': 70}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=70    median=   0.17  p5=   0.08  p95=   0.26  max=   0.36 ms
+  processing -> pulse submitted      n=70    median=   3.08  p5=   1.77  p95=   6.44  max=   6.71 ms
+  submitted -> AO worker picked      n=70    median=   0.31  p5=   0.15  p95=   0.71  max=   1.40 ms
+  worker picked -> NI start call     n=70    median=   0.09  p5=   0.05  p95=   0.18  max=   0.21 ms
+  NI start call duration             n=70    median=  18.59  p5=  12.65  p95=  26.71  max=  31.15 ms
+  AI read -> NI start returned       n=70    median=  22.36  p5=  16.43  p95=  30.08  max=  33.32 ms

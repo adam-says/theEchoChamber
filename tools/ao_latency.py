@@ -141,7 +141,8 @@ def main() -> None:
     print("\nOn the AI clock (physical):")
     summary("input edge -> output edge", (out_edges[paired] - in_edges[pos[paired]]) * to_ms)
     nxt = np.searchsorted(out_edges, in_edges)
-    answered = (nxt < out_edges.size) & (out_edges[np.minimum(nxt, out_edges.size - 1)] - in_edges <= window)
+    answered = (nxt < out_edges.size) & (out_edges[np.minimum(nxt, out_edges.size - 1)] - in_edges <= window) \
+        if out_edges.size else np.zeros(in_edges.size, bool)
     print(f"  input pulses with no output within {a.window_ms:.0f} ms: {int((~answered).sum())}")
     if command is not None:
         # The app writes each pulse into ao_command_V at the sample it intended; the gap to the

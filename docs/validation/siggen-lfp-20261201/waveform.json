@@ -1,0 +1,22 @@
+{
+  "source": "sample/test_AI0_AI1.h5 signals/ai_raw_V channel 0 (AI0), whole-slice 4-AP recording",
+  "source_start_s": 126.6,
+  "source_rate_hz": 20000,
+  "decimation": 10,
+  "playback_rate_hz": 2000,
+  "points": 16384,
+  "loop_s": 8.192,
+  "dc_removed": "median of the window",
+  "crossfade_ms": 50.0,
+  "range_V": [
+    -0.04523,
+    0.027752
+  ],
+  "generator": {
+    "FREQ_Hz": 0.1220703125,
+    "AMPL_Vpp": 0.07298,
+    "OFST_V": -0.008739,
+    "load": "HighZ"
+  },
+  "data_encoding": "int16 little-endian; +-32767 maps to +-AMPL/2 around OFST (confirm by reading back with WVDT? M50)"
+}

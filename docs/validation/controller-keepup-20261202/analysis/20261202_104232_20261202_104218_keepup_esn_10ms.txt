@@ -1,0 +1,21 @@
+20261202_104232_20261202_104218_keepup_esn_10ms.h5: 180.9 s at 20000 Hz, 368450 input pulses, 81 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=81    median=   0.15  p5=   0.00  p95=   1.15  max=   1.45 ms
+  input pulses with no output within 500 ms: 250472
+  recorded AO command pulses: 81
+  recorded command -> output edge    n=81    median=  28.45  p5=  20.00  p95=  39.20  max=  42.50 ms
+
+Per pulse (81 committed in the recording, 81 matched to an edge):
+  decision sample -> output edge     n=81    median=  28.45  p5=  20.00  p95=  39.20  max=  42.50 ms
+  newest sample seen -> output edge  n=81    median=  23.80  p5=  16.55  p95=  33.10  max=  34.10 ms
+  stage counts: {'ao_commit': 81, 'ao_reserved': 81, 'committed_tail_rendered': 37, 'rendered_for_ao': 81}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=81    median=   0.17  p5=   0.07  p95=   0.27  max=   0.69 ms
+  processing -> pulse submitted      n=81    median=   4.71  p5=   2.52  p95=   7.95  max=   9.15 ms
+  submitted -> AO worker picked      n=81    median=   0.40  p5=   0.17  p95=   0.88  max=   1.63 ms
+  worker picked -> NI start call     n=81    median=   0.11  p5=   0.05  p95=   0.18  max=   0.19 ms
+  NI start call duration             n=81    median=  17.65  p5=  10.51  p95=  25.35  max=  30.50 ms
+  AI read -> NI start returned       n=81    median=  23.59  p5=  16.29  p95=  30.29  max=  33.76 ms

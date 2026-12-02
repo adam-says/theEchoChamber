@@ -1,0 +1,10 @@
+20261202_103904_20261202_103849_keepup_pid_10ms.h5: 180.8 s at 20000 Hz, 370965 input pulses, 0 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          no data
+  input pulses with no output within 500 ms: 370965
+  recorded AO command pulses: 0
+  recorded command -> output edge    no data
+
+Host side (wall clock, from the run log):
+  no committed 'AO timing' lines in the log

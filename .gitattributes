@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Signal-generator CSVs must keep CRLF exactly as loaded on the RSDG805
+docs/validation/**/*.CSV -text
