@@ -71,11 +71,19 @@ def load(path: Path, monitor_source: str):
 
 def rising_edges(x: np.ndarray, min_swing: float) -> np.ndarray:
     """Sample indices where x first crosses halfway between its low and high levels."""
-    lo, hi = np.percentile(x, 1), np.percentile(x, 99.9)
+    # The top uses the maximum: a few short pulses in a long run sit far below any high percentile.
+    lo, hi = np.percentile(x, 1), float(np.max(x)) if x.size else 0.0
     if hi - lo < min_swing:
         return np.array([], dtype=np.int64)
     above = x > (lo + hi) / 2
     return np.flatnonzero(above[1:] & ~above[:-1]) + 1
+
+
+def next_edge(edges: np.ndarray, at: np.ndarray, window: int):
+    """First edge at or after each position, and whether it falls within window samples."""
+    k = np.searchsorted(edges, at)
+    found = edges[np.minimum(k, edges.size - 1)] if edges.size else np.zeros_like(at)
+    return found, (k < edges.size) & (found - at <= window)
 
 
 def summary(name: str, values_ms) -> None:
@@ -140,27 +148,21 @@ def main() -> None:
     paired = (pos >= 0) & (out_edges - in_edges[np.maximum(pos, 0)] <= window)
     print("\nOn the AI clock (physical):")
     summary("input edge -> output edge", (out_edges[paired] - in_edges[pos[paired]]) * to_ms)
-    nxt = np.searchsorted(out_edges, in_edges)
-    answered = (nxt < out_edges.size) & (out_edges[np.minimum(nxt, out_edges.size - 1)] - in_edges <= window) \
-        if out_edges.size else np.zeros(in_edges.size, bool)
+    _, answered = next_edge(out_edges, in_edges, window)
     print(f"  input pulses with no output within {a.window_ms:.0f} ms: {int((~answered).sum())}")
     if command is not None:
         # The app writes each pulse into ao_command_V at the sample it intended; the gap to the
         # physical edge is how far the recorded command sits ahead of the real output.
         cmd_edges = rising_edges(command, min_swing=0.5)
-        k = np.searchsorted(out_edges, cmd_edges)
-        hit = (k < out_edges.size) & (out_edges[np.minimum(k, out_edges.size - 1)] - cmd_edges <= window)
+        edge, hit = next_edge(out_edges, cmd_edges, window)
         print(f"  recorded AO command pulses: {cmd_edges.size}")
-        summary("recorded command -> output edge", (out_edges[k[hit]] - cmd_edges[hit]) * to_ms)
+        summary("recorded command -> output edge", (edge[hit] - cmd_edges[hit]) * to_ms)
 
     if stages is not None and stages.size:
         commits = stages[stages["stage"] == b"ao_commit"]
         source = commits["source_sample_index"].astype(np.int64)
         latest = commits["latest_sample_index"].astype(np.int64)
-        j = np.searchsorted(out_edges, source)
-        ok = j < out_edges.size
-        edge = out_edges[np.minimum(j, out_edges.size - 1)]
-        ok &= edge - source <= window
+        edge, ok = next_edge(out_edges, source, window)
         print(f"\nPer pulse ({commits.size} committed in the recording, {int(ok.sum())} matched to an edge):")
         summary("decision sample -> output edge", (edge[ok] - source[ok]) * to_ms)
         summary("newest sample seen -> output edge", (edge[ok] - latest[ok]) * to_ms)

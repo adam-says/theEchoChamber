@@ -363,3 +363,40 @@ class H5RecorderBatchingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ao_fired_keeps_only_committed_pulses_and_command_keeps_all(tmp_path) -> None:
+    config = app.AppConfig(record_dir=tmp_path, processing_block_ms=5.0,
+                           recorder_batch_s=0.005, recorder_flush_s=0.005)
+    recorder = app.H5Recorder(config, {"configuration": app.serializable_config(config)})
+    path = recorder.start("fired-trace")
+    count = config.chunk_size
+    blocks = []
+    for index in range(3):
+        command = np.zeros((1, count))
+        if index == 0:
+            command[0, 10:20] = 1.0   # committed after its block is on disk
+            command[0, 50:60] = 1.0   # cancelled
+        blocks.append(app.RecordBlock(
+            sample_index=1_000 + index * count, ao_target_sample_index=1_000 + index * count,
+            ai=np.zeros((2, count)), raw_esn=np.zeros((1, count)), model_esn=np.zeros((1, count)),
+            pulse_threshold=np.zeros((1, count)), pulse_peak=np.zeros((1, count)),
+            pulse_fired=np.zeros((1, count)), safe_ao=command, actual_stim=None, armed=True,
+            mode_value=1.0, controller_id="rule", config_generation=1,
+            controller_diagnostics={}))
+    recorder.submit(blocks[0])
+    time.sleep(0.05)
+    recorder.record_action_stage(sample_index=1_010, generation=1, stage="ao_commit",
+                                 controller="rule", request_id="p1", range_end_sample_index=1_020)
+    recorder.record_action_stage(sample_index=1_050, generation=1, stage="ao_cancelled",
+                                 controller="rule", request_id="p2", range_end_sample_index=1_060)
+    for block in blocks[1:]:
+        recorder.submit(block)
+    recorder.stop_recording(timeout=5.0)
+    recorder.close()
+    with h5py.File(path, "r") as file:
+        intended = file["signals/ao_command_V"][0]
+        fired = file["signals/ao_fired_V"][0]
+    assert fired.size == intended.size == 3 * count
+    assert np.flatnonzero(intended).tolist() == list(range(10, 20)) + list(range(50, 60))
+    assert np.flatnonzero(fired).tolist() == list(range(10, 20))

@@ -1,0 +1,28 @@
+Firing 1.0 V, 0.1 ms pulses on Dev2/ao0; watching ai7. Isolator must be disconnected from tissue.
+
+finite / USB transfer default: 200 fired, 199 seen on ai7
+  round trip (newest AI sample -> edge)  median  21.80  p95  32.10  max  63.15 ms  (n=199)
+  host call that fires the pulse         median  12.56  p95  23.02  max  33.93 ms  (n=200)
+  measured pulse width                   median   0.10  p95   0.10  max   0.10 ms  (n=200)
+
+retrig / USB transfer default: 200 fired, 199 seen on ai7
+  round trip (newest AI sample -> edge)  median  16.30  p95  17.00  max  29.60 ms  (n=199)
+  host call that fires the pulse         median   7.44  p95   7.89  max  17.41 ms  (n=200)
+  measured pulse width                   median   0.10  p95   0.10  max   0.10 ms  (n=200)
+Firing 1.0 V, 0.2 ms pulses on Dev2/ao0; watching ai7. Isolator must be disconnected from tissue.
+
+retrig / USB transfer default: 200 fired, 199 seen on ai7
+  round trip (newest AI sample -> edge)  median  16.00  p95  16.73  max  54.55 ms  (n=199)
+  host call that fires the pulse         median   7.22  p95   7.81  max  45.32 ms  (n=200)
+  measured pulse width                   median   0.20  p95   0.20  max   0.20 ms  (n=200)
+Firing 1.0 V, 5.0 ms pulses on Dev2/ao0; watching ai7. Isolator must be disconnected from tissue.
+
+finite / USB transfer default: 200 fired, 199 seen on ai7
+  round trip (newest AI sample -> edge)  median  21.80  p95  32.40  max  51.55 ms  (n=199)
+  host call that fires the pulse         median  12.30  p95  22.93  max  42.52 ms  (n=200)
+  measured pulse width                   median   5.00  p95   5.00  max   5.00 ms  (n=200)
+
+retrig / USB transfer default: 200 fired, 199 seen on ai7
+  round trip (newest AI sample -> edge)  median  16.30  p95  17.00  max  18.70 ms  (n=199)
+  host call that fires the pulse         median   7.24  p95   7.58  max   9.79 ms  (n=200)
+  measured pulse width                   median   5.00  p95   5.00  max   5.00 ms  (n=200)

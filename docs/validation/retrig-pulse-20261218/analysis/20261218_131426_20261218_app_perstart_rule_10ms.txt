@@ -1,0 +1,21 @@
+20261218_131426_20261218_app_perstart_rule_10ms.h5: 120.5 s at 20000 Hz, 126 input pulses, 126 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          n=52    median= 205.85  p5=  30.68  p95= 436.12  max= 491.35 ms
+  input pulses with no output within 500 ms: 74
+  recorded AO command pulses: 220
+  recorded command -> output edge    n=154   median=  31.50  p5=  21.96  p95= 375.04  max= 489.20 ms
+
+Per pulse (126 committed in the recording, 126 matched to an edge):
+  decision sample -> output edge     n=126   median=  29.58  p5=  21.71  p95=  40.63  max=  50.80 ms
+  newest sample seen -> output edge  n=126   median=  24.35  p5=  18.25  p95=  36.25  max=  48.75 ms
+  stage counts: {'ao_cancelled': 94, 'ao_commit': 126, 'ao_reserved': 126, 'committed_tail_rendered': 64, 'rendered_for_ao': 220}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=126   median=   0.19  p5=   0.08  p95=  10.65  max=  14.95 ms
+  processing -> pulse submitted      n=126   median=   3.83  p5=   1.87  p95=   6.84  max=   7.59 ms
+  submitted -> AO worker picked      n=126   median=   0.37  p5=   0.16  p95=   0.77  max=   7.07 ms
+  worker picked -> NI start call     n=126   median=   0.11  p5=   0.05  p95=   0.19  max=   0.55 ms
+  NI start call duration             n=126   median=  18.48  p5=  11.90  p95=  25.39  max=  31.68 ms
+  AI read -> NI start returned       n=126   median=  23.92  p5=  17.00  p95=  33.11  max=  43.41 ms

@@ -28,6 +28,9 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
             self.ao_channels = SimpleNamespace(add_ao_voltage_chan=lambda *a, **k: None)
             self.timing = SimpleNamespace(cfg_samp_clk_timing=lambda *a, **k: calls.append(k))
             self.out_stream = SimpleNamespace()
+            self.do_channels = SimpleNamespace(add_do_chan=lambda line: calls.append(line))
+            self.triggers = SimpleNamespace(start_trigger=SimpleNamespace(
+                cfg_dig_edge_start_trig=lambda source: calls.append(source)))
 
         def __enter__(self):
             return self
@@ -43,9 +46,6 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
 
         def control(self, mode):
             calls.append(mode)
-
-        def is_task_done(self):
-            return True
 
         def stop(self):
             calls.append("stop")
@@ -68,20 +68,27 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
                         SimpleNamespace(DONT_ALLOW_REGENERATION=0, ALLOW_REGENERATION=1))
     monkeypatch.setattr(app, "AnalogSingleChannelWriter",
                         lambda *a, **k: SimpleNamespace(write_many_sample=write_waveform))
+    def sleep(seconds):
+        now[0] += seconds
+
     monkeypatch.setattr(app, "time", SimpleNamespace(
-        monotonic=lambda: now[0], perf_counter_ns=lambda: int(now[0] * 1e9)))
-    ao = app.FinitePulseAo(app.AppConfig(), state, publish)
+        monotonic=lambda: now[0], perf_counter_ns=lambda: int(now[0] * 1e9), sleep=sleep))
+    ao = app.FinitePulseAo(app.AppConfig(device="Dev1"), state, publish)
     plan = app.SafetyAdmittedPulsePlan("p", 1, 0, 0, 0, np.ones(2))
     ao.start()
     try:
         assert loaded.wait(2)
         ao.submit(plan)
+        # Loaded once, then armed: AO listens on PFI0, which is the trigger line, held low.
         assert calls == [0.0, {"sample_mode": "finite", "samps_per_chan": 3},
-                         [1.0, 1.0, 0.0], "commit", "cancelled"]
+                         [1.0, 1.0, 0.0], "commit", "Dev1/port1/line0", False,
+                         "/Dev1/PFI0", "start", "cancelled"]
+        assert ao._cached_handle.triggers.start_trigger.retriggerable is True
         snapshot.mode, snapshot.armed = "closed-loop", True
         ao.submit(plan)
         assert completed.wait(2)
-        assert calls[5:] == ["reserved", "start", "stop", "committed"]
+        # Fired by one edge on the trigger line; the AO task is never restarted per pulse.
+        assert calls[9:] == ["reserved", True, False, "committed"]
         # Wait for the worker to release its slot before testing the interval.
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
@@ -90,12 +97,13 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
         assert rejected_interval.wait(2)
         assert ao._slot.acquire(timeout=2)
         ao._slot.release()
-        assert calls.count("start") == 1
+        assert calls.count(True) == 1
         now[0] = 10.5
         completed.clear()
         ao.submit(plan)
         assert completed.wait(2)
-        assert calls.count("start") == 2
+        assert calls.count(True) == 2
+        assert calls.count("start") == 1
         assert calls.count([1.0, 1.0, 0.0]) == 1
         assert calls.count("commit") == 1
         assert ao._slot.acquire(timeout=2)
@@ -106,7 +114,7 @@ def test_finite_ao_loads_while_disarmed_and_reuses_waveform(monkeypatch):
         loaded.clear()
         snapshot.waveform_key = (0.5, 0.15, "active_low")
         assert loaded.wait(2)
-        assert calls.count("start") == 2
+        assert calls.count(True) == 2
         assert calls.count([-0.5, -0.5, -0.5, 0.0]) == 1
     finally:
         ao.stop()

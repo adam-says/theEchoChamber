@@ -24,3 +24,21 @@ def test_offsets_event_indices_and_finds_loopback_edges(tmp_path):
     assert rising_edges(monitor, 0.5).tolist() == [1600]
     assert stages["source_sample_index"].tolist() == [1000]
     assert stages["latest_sample_index"].tolist() == [1200]
+
+
+def test_next_edge_handles_no_edges_and_the_window():
+    import numpy as np
+    from tools.ao_latency import next_edge
+    edge, ok = next_edge(np.array([], dtype=np.int64), np.array([5, 9]), window=10)
+    assert not ok.any() and edge.shape == (2,)
+    edge, ok = next_edge(np.array([10, 40]), np.array([5, 15, 50]), window=10)
+    assert edge.tolist()[:2] == [10, 40] and ok.tolist() == [True, False, False]
+
+
+def test_rising_edges_finds_rare_pulses():
+    import numpy as np
+    from tools.ao_latency import rising_edges
+    x = np.zeros(1_000_000)
+    for start in (100_000, 500_000):
+        x[start:start + 100] = 1.0   # 0.02 % of samples are high
+    assert rising_edges(x, min_swing=0.5).tolist() == [100_000, 500_000]

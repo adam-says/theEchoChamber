@@ -1,8 +1,8 @@
-20261201_141445_pulseTest.h5: 45.2 s at 20000 Hz, 1005 input pulses, 501 output pulses on the monitor
+20261201_141445_pulseTest.h5: 45.2 s at 20000 Hz, 833 input pulses, 501 output pulses on the monitor
 
 On the AI clock (physical):
-  input edge -> output edge          n=501   median=  20.10  p5=   1.85  p95=  57.15  max=  66.90 ms
-  input pulses with no output within 500 ms: 335
+  input edge -> output edge          n=501   median=  20.20  p5=   1.85  p95=  57.15  max=  66.90 ms
+  input pulses with no output within 500 ms: 164
   recorded AO command pulses: 659
   recorded command -> output edge    n=659   median=  33.80  p5=   2.40  p95=  55.16  max= 101.75 ms
 

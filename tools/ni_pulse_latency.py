@@ -12,6 +12,10 @@ AI sample clock, so Windows timer jitter does not enter it.
 Methods:
   finite     a preloaded finite AO task, started for each pulse (what the app does now)
   on_demand  an untimed AO task: write the high level, sleep, write 0
+  retrig     the same preloaded finite AO pulse, started once and armed to retrigger on
+             every rising edge at --trigger (a PFI pin); each pulse is fired by one
+             on-demand digital write to --do-line, which must reach that PFI pin (the same
+             pin, e.g. port1/line0 = PFI0, or a wire from e.g. port0/line0 to PFI0)
 
 Each method can be repeated with different AI USB transfer sizes, which control
 how long acquired samples wait on the board before reaching the host.
@@ -77,7 +81,7 @@ def run(args, method: str, xfer_size) -> None:
 
         ao = stack.enter_context(nidaqmx.Task("latency_ao"))
         ao.ao_channels.add_ao_voltage_chan(f"{args.device}/{args.ao}", min_val=-10, max_val=10)
-        if method == "finite":
+        if method in ("finite", "retrig"):
             wave = np.zeros(width + 1)
             wave[:width] = args.amplitude  # trailing zero leaves AO at 0 V after the pulse
             ao.timing.cfg_samp_clk_timing(rate, sample_mode=AcquisitionType.FINITE, samps_per_chan=wave.size)
@@ -86,6 +90,17 @@ def run(args, method: str, xfer_size) -> None:
         else:
             ao.write(0.0)
         stack.callback(_zero, args)
+        if method == "retrig":
+            do = stack.enter_context(nidaqmx.Task("latency_do"))
+            try:
+                do.do_channels.add_do_chan(f"{args.device}/{args.do_line}")
+                do.write(False)
+                ao.triggers.start_trigger.cfg_dig_edge_start_trig(f"/{args.device}/{args.trigger}")
+                ao.triggers.start_trigger.retriggerable = True
+                ao.start()  # armed once; each DO rising edge now plays the pulse
+            except Exception as exc:
+                print(f"  retrig ({args.do_line} -> {args.trigger}): not accepted by the driver ({exc}); skipped")
+                return
 
         def drain():
             n = ai.in_stream.avail_samp_per_chan
@@ -106,6 +121,10 @@ def run(args, method: str, xfer_size) -> None:
                 call_ms.append((time.perf_counter() - t0) * 1000)
                 ao.wait_until_done(timeout=2.0)
                 ao.stop()
+            elif method == "retrig":
+                do.write(True)
+                call_ms.append((time.perf_counter() - t0) * 1000)
+                do.write(False)  # the pulse width comes from the AO clock, not from this line
             else:
                 ao.write(args.amplitude)
                 call_ms.append((time.perf_counter() - t0) * 1000)
@@ -149,7 +168,10 @@ def main() -> None:
     p.add_argument("--interval", type=float, default=0.2, help="seconds between pulses")
     p.add_argument("--width-ms", type=float, default=5.0)
     p.add_argument("--amplitude", type=float, default=1.0, help="pulse level in V (max 5)")
-    p.add_argument("--methods", nargs="+", default=["finite", "on_demand"], choices=("finite", "on_demand"))
+    p.add_argument("--methods", nargs="+", default=["finite", "on_demand"],
+                   choices=("finite", "on_demand", "retrig"))
+    p.add_argument("--do-line", default="port1/line0", help="digital line written to fire 'retrig'")
+    p.add_argument("--trigger", default="PFI0", help="PFI pin the 'retrig' AO task listens to")
     p.add_argument("--usb-xfer-sizes", nargs="+", default=["default"],
                    help="AI USB transfer request sizes in bytes to try, or 'default'")
     args = p.parse_args()

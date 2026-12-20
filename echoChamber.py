@@ -1142,6 +1142,8 @@ class H5Recorder:
         self._electrode_dataset: Optional[h5py.Dataset] = None
         self._ao_dataset: Optional[h5py.Dataset] = None
         self._actual_dataset: Optional[h5py.Dataset] = None
+        self._fired_dataset: Optional[h5py.Dataset] = None
+        self._fired_ranges: list[tuple[int, int]] = []  # committed pulses, AI sample indices
         self._diagnostics_dataset: Optional[h5py.Dataset] = None
         self._controller_dataset: Optional[h5py.Dataset] = None
         self._mode_dataset: Optional[h5py.Dataset] = None
@@ -1274,6 +1276,18 @@ class H5Recorder:
                 chunks=(1, self._batch_samples), dtype=np.float32, **compression,
             )
             self._ao_dataset.attrs["unit"] = "V"
+            self._ao_dataset.attrs["description"] = (
+                "intended: every pulse the controller requested, at its decision sample, "
+                "including pulses the AO worker later cancelled")
+            self._fired_dataset = signals.create_dataset(
+                "ao_fired_V", shape=(1, 0), maxshape=(1, None),
+                chunks=(1, self._batch_samples), dtype=np.float32, **compression,
+            )
+            self._fired_dataset.attrs["unit"] = "V"
+            self._fired_dataset.attrs["description"] = (
+                "fired: the intended trace restricted to pulses the board was told to fire "
+                "(ao_commit), at the same samples; the physical edge comes later, see "
+                "actual_stim_monitor_V")
             if self.config.actual_stim_monitor_channel:
                 self._actual_dataset = signals.create_dataset(
                     "actual_stim_monitor_V", shape=(1, 0), maxshape=(1, None),
@@ -1498,12 +1512,35 @@ class H5Recorder:
                     if raise_on_overflow:
                         raise RuntimeError(self.error or "recording action-stage limit exceeded")
                     return
+                if stage == "ao_commit" and range_end_sample_index is not None:
+                    self._fired_ranges.append((int(sample_index), int(range_end_sample_index)))
                 self._pending_action_stages.append((sample_index, generation, stage, controller,
                     requested_rate_hz, reason, request_id,
                     sample_index if source_sample_index is None else source_sample_index,
                     sample_index if latest_sample_index is None else latest_sample_index,
                     sample_index if target_sample_index is None else target_sample_index,
                     -1 if range_end_sample_index is None else int(range_end_sample_index)))
+
+    def _write_fired(self, start: int, stop: int) -> None:
+        """Extend ao_fired_V with zeros, then copy in every committed pulse already on disk."""
+        if self._fired_dataset is None:
+            return
+        self._fired_dataset.resize(stop, axis=1)
+        self._fired_dataset[:, start:stop] = 0.0
+        # shortcut: maps sample index to file position by the first index alone; after a
+        # sample discontinuity later pulses land offset. Use the block records if gaps matter.
+        first = int(self._file.attrs["first_ai_sample_index"])
+        with self._action_stage_lock:
+            ranges, self._fired_ranges = self._fired_ranges, []
+        for begin, end in ranges:
+            a, b = begin - first, end - first
+            if b > stop:  # the batch holding the pulse's end is still on its way
+                with self._action_stage_lock:
+                    self._fired_ranges.append((begin, end))
+                continue
+            if b > 0:
+                a = max(a, 0)
+                self._fired_dataset[:, a:b] = self._ao_dataset[:, a:b]
 
     def _pending_action_count_locked(self) -> int:
         return (len(self._pending_action_stages) + int(self._open_fault_zero_range is not None)
@@ -1585,6 +1622,7 @@ class H5Recorder:
                 self._file.close()
                 self._file = None
                 self._ai_dataset = self._electrode_dataset = self._ao_dataset = self._actual_dataset = None
+                self._fired_dataset = None
                 self._diagnostics_dataset = self._mode_dataset = self._arming_dataset = None
                 self._controller_dataset = None
                 self._pulse_dataset = self._gap_dataset = None
@@ -1719,6 +1757,7 @@ class H5Recorder:
                         self._actual_dataset.resize(stop, axis=1)
                         self._actual_dataset[:, start:stop] = actual
                     self._append_block_record_batch(batch, start)
+                    self._write_fired(start, stop)
                     try:
                         self._flush_action_stages()
                     except Exception:
@@ -2993,7 +3032,16 @@ class InputBatch:
 
 
 class FinitePulseAo:
-    """One finite pulse at a time. Only this worker touches the NI output."""
+    """One finite pulse at a time. Only this worker touches the NI output.
+
+    The pulse is preloaded and the AO task is started once, armed to replay it on every
+    rising edge at PFI0. A pulse is fired by one on-demand write to port1/line0, which is
+    the same pin, so no wiring is needed. Width stays on the AO clock; this avoids the
+    slow, erratic per-pulse start() (docs/validation/retrig-pulse-20261218).
+    """
+
+    TRIGGER_LINE = "port1/line0"   # PFI0 as a digital output: only this worker drives it
+    TRIGGER_PFI = "PFI0"
 
     def __init__(self, config, state, publish):
         self.config, self.state, self.publish = config, state, publish
@@ -3006,6 +3054,7 @@ class FinitePulseAo:
         self._cached_key = None
         self._cached_waveform = None
         self._cached_handle = None
+        self._trigger = None
         self._thread = threading.Thread(target=self._run, name="finite-ao", daemon=True)
 
     def _channel(self, task):
@@ -3022,9 +3071,25 @@ class FinitePulseAo:
             task.write(0.0, auto_start=True)
 
     def _clear_cached_task(self):
-        self._cached_key = self._cached_waveform = self._cached_handle = None
+        self._cached_key = self._cached_waveform = self._cached_handle = self._trigger = None
         self.state.mark_waveform_loaded(None)
         self._cached_task.close()
+
+    def _arm(self, task, stack):
+        """Start the loaded AO task listening for PFI0 edges; return the line that fires it."""
+        device = self.config.device
+        trigger = stack.enter_context(self._open_task("echo-chamber-ao-trigger"))
+        trigger.do_channels.add_do_chan(f"{device}/{self.TRIGGER_LINE}")
+        trigger.write(False)
+        task.triggers.start_trigger.cfg_dig_edge_start_trig(f"/{device}/{self.TRIGGER_PFI}")
+        task.triggers.start_trigger.retriggerable = True
+        # Armed while software is disarmed too: no edge can reach PFI0 except our own write.
+        task.start()
+        return trigger
+
+    def _fire(self):
+        self._trigger.write(True)
+        self._trigger.write(False)  # the width comes from the AO clock, not from this line
 
     def _load_waveform(self, task, samples):
         self._channel(task)
@@ -3060,14 +3125,16 @@ class FinitePulseAo:
         with contextlib.ExitStack() as stack:
             task = stack.enter_context(self._open_task("echo-chamber-ao-pulse"))
             begin, end, committed = self._load_waveform(task, samples)
+            self._trigger = self._arm(task, stack)
             self._cached_task = stack.pop_all()
             self._cached_handle = task
             self._cached_key = key
             self._cached_waveform = samples
         self.state.mark_waveform_loaded(key)
-        LOG.info("Finite AO waveform loaded and committed: level=%g V duration=%g ms polarity=%s "
+        LOG.info("Finite AO waveform loaded and armed on %s: level=%g V duration=%g ms polarity=%s "
                  "upload_ms=%.3f commit_ms=%.3f",
-                 amplitude, duration_ms, polarity, (end - begin) / 1e6, (committed - end) / 1e6)
+                 self.TRIGGER_PFI, amplitude, duration_ms, polarity,
+                 (end - begin) / 1e6, (committed - end) / 1e6)
 
     def start(self):
         self._zero()
@@ -3146,24 +3213,24 @@ class FinitePulseAo:
                         reused = True
                         self._outcome(plan, controller, "reserved", "finite AO start pending")
                         launched = True  # Start failure may leave output status unknown.
+                        # Logged as ni_start_* so existing analysis tools keep reading it.
                         start_ns = time.perf_counter_ns()
-                        task.start()
+                        self._fire()
                         started_ns = time.perf_counter_ns()
                         # Host-side onset proxy; only loopback can measure the edge.
                         self._last_start = time.monotonic()
                     if launched:
-                        deadline = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate + 0.5
-                        while not task.is_task_done():
+                        # The retriggered task never reports done; the pulse began during the
+                        # write, so it has ended once its own length has passed after it.
+                        done_at = time.monotonic() + (plan.waveform_v.size + 1) / self.config.sample_rate
+                        while time.monotonic() < done_at:
                             if not self._allowed(self.state.snapshot(), plan.generation):
                                 task.stop()
                                 status, reason = "write_unknown", "finite pulse interrupted"
                                 break
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError("finite AO pulse did not complete")
                             time.sleep(0.001)
                         else:
-                            task.stop()
-                            status, reason = "committed", "NI finite task completed; physical onset unmeasured"
+                            status, reason = "committed", "NI retriggered pulse fired; physical onset unmeasured"
             except Exception as exc:
                 status = "write_unknown" if launched else "cancelled"
                 reason = f"finite AO failed: {exc}"
@@ -3201,12 +3268,7 @@ class FinitePulseAo:
 
 
 class _SimulatedNiTask:
-    """Stands in for one NI AO task: start() plays the loaded pulse for its real duration."""
-
-    def __init__(self, sample_rate: int) -> None:
-        self.sample_rate = sample_rate
-        self.samples = 0
-        self._done_at = 0.0
+    """Stands in for one NI AO task; the worker times the pulse itself."""
 
     def __enter__(self) -> "_SimulatedNiTask":
         return self
@@ -3217,29 +3279,28 @@ class _SimulatedNiTask:
     def write(self, *_args: Any, **_kwargs: Any) -> None:
         return None
 
-    def start(self) -> None:
-        self._done_at = time.monotonic() + self.samples / self.sample_rate
-
-    def is_task_done(self) -> bool:
-        return time.monotonic() >= self._done_at
-
     def stop(self) -> None:
-        self._done_at = 0.0
+        return None
 
 
 class SimulatedFinitePulseAo(FinitePulseAo):
     """Replay output: the production finite-pulse worker with the NI calls simulated."""
 
     def _open_task(self, name):
-        return _SimulatedNiTask(self.config.sample_rate)
+        return _SimulatedNiTask()
 
     def _channel(self, task):
         return None
 
     def _load_waveform(self, task, samples):
-        task.samples = samples.size + 1  # NI plays the pulse plus its trailing zero
         now = time.perf_counter_ns()
         return now, now, now
+
+    def _arm(self, task, stack):
+        return task
+
+    def _fire(self):
+        return None
 
 
 class RealDaq(BaseDaq):

@@ -1,8 +1,8 @@
-20261202_103535_20261202_103511_keepup_rule_10ms.h5: 180.7 s at 20000 Hz, 360500 input pulses, 88 output pulses on the monitor
+20261202_103535_20261202_103511_keepup_rule_10ms.h5: 180.7 s at 20000 Hz, 116 input pulses, 88 output pulses on the monitor
 
 On the AI clock (physical):
-  input edge -> output edge          n=88    median=   0.25  p5=   0.00  p95=   6.74  max=   9.05 ms
-  input pulses with no output within 500 ms: 233774
+  input edge -> output edge          n=66    median=  32.62  p5=  25.16  p95=  42.54  max=  46.90 ms
+  input pulses with no output within 500 ms: 0
   recorded AO command pulses: 88
   recorded command -> output edge    n=88    median=  27.93  p5=  20.95  p95=  37.18  max=  41.70 ms
 

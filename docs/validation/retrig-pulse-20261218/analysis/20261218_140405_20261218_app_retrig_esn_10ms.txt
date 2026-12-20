@@ -1,0 +1,21 @@
+20261218_140405_20261218_app_retrig_esn_10ms.h5: 120.7 s at 20000 Hz, 9 input pulses, 9 output pulses on the monitor
+
+On the AI clock (physical):
+  input edge -> output edge          no data
+  input pulses with no output within 500 ms: 9
+  recorded AO command pulses: 9
+  recorded command -> output edge    n=9     median=  21.50  p5=  17.10  p95=  25.92  max=  26.70 ms
+
+Per pulse (9 committed in the recording, 9 matched to an edge):
+  decision sample -> output edge     n=9     median=  21.50  p5=  17.10  p95=  25.92  max=  26.70 ms
+  newest sample seen -> output edge  n=9     median=  17.15  p5=  12.15  p95=  21.75  max=  22.55 ms
+  stage counts: {'ao_commit': 9, 'ao_reserved': 9, 'committed_tail_rendered': 4, 'rendered_for_ao': 9}
+
+Host side (wall clock, from the run log):
+  AI data already queued at read     no data
+  AI read -> processing start        n=9     median=   0.18  p5=   0.09  p95=   0.33  max=   0.38 ms
+  processing -> pulse submitted      n=9     median=   5.56  p5=   2.73  p95=   7.92  max=   8.31 ms
+  submitted -> AO worker picked      n=9     median=   0.30  p5=   0.19  p95=   0.77  max=   0.78 ms
+  worker picked -> NI start call     n=9     median=   0.12  p5=   0.05  p95=   0.17  max=   0.18 ms
+  NI start call duration             n=9     median=  15.93  p5=  15.28  p95=  19.62  max=  19.97 ms
+  AI read -> NI start returned       n=9     median=  23.96  p5=  19.88  p95=  24.91  max=  24.98 ms
