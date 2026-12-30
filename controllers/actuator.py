@@ -45,6 +45,10 @@ class PulsePlan:
     waveform_v: np.ndarray
 
 
+PULSE_CLOCK_FIELDS = ("ai_received_ns", "processing_started_ns", "submitted_ns",
+                      "worker_picked_ns", "ni_start_begin_ns", "ni_start_end_ns")
+
+
 @dataclass(frozen=True)
 class PulseAoOutcome:
     """Scheduler-authoritative status for an absolute, half-open AO range."""
@@ -59,6 +63,7 @@ class PulseAoOutcome:
     target_onset_sample_index: int | None = None
     latest_sample_index: int | None = None
     controller_id: str | None = None
+    clock_ns: tuple[int | None, ...] = ()  # host times, in PULSE_CLOCK_FIELDS order
 
     def __post_init__(self) -> None:
         if self.status not in {"reserved", "committed", "cancelled", "write_unknown"}:

@@ -438,6 +438,9 @@ Each transition to armed output stores the selected controller, its complete
 settings, and the trigger settings. The multi-controller reader labels these
 armed intervals on the mode plot. Compressed `float32` AI/AO signals,
 calibration, AO pipeline delay, and discontinuity/pulse events are retained.
+Each fired or cancelled pulse in `events/action_stages` also keeps the computer's
+clock (ns) at each step; `submitted_ns` comes just after the decision, and 0 means the
+step was not reached. Add the dataset's `clock_ns_to_unix_ns` attribute for wall time.
 
 ## Contributors
 

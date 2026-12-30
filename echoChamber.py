@@ -54,7 +54,7 @@ import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed
 from controllers import (
-    ActuatorFeedback, ControllerAction, ControllerInput, EsnController, PulseAoOutcome, PulseEvent, PulsePlan,
+    PULSE_CLOCK_FIELDS, ActuatorFeedback, ControllerAction, ControllerInput, EsnController, PulseAoOutcome, PulseEvent, PulsePlan,
     PIDController, PulseActuator, RuleController,
     controller_catalog,
     PID_CONTROLLER_DEFAULTS, RULE_CONTROLLER_DEFAULTS, build_controller,
@@ -1160,7 +1160,7 @@ class H5Recorder:
         self._last_source_end: Optional[int] = None
         self._last_mode: Optional[int] = None
         self._action_stage_lock = threading.Lock()
-        self._pending_action_stages: list[tuple[int, int, str, str, float, str, str, int, int, int, int]] = []
+        self._pending_action_stages: list[tuple[Any, ...]] = []
         self._open_fault_zero_range: Optional[tuple[int, int, int, str, str]] = None
         self._action_stage_inflight_count = 0
         self._action_stage_flush_failed = False
@@ -1332,7 +1332,10 @@ class H5Recorder:
                                                   ("target_sample_index", "<u8"), ("sample_index", "<u8"),
                                                   ("range_end_sample_index", "<i8"),
                                                   ("stage", "S24"), ("controller", "S16"),
-                                                  ("requested_rate_Hz", "<f4"), ("reason", "S96")]), **compression)
+                                                  ("requested_rate_Hz", "<f4"), ("reason", "S96"),
+                                                  *((name, "<i8") for name in PULSE_CLOCK_FIELDS)]), **compression)
+            # Host clock per pulse, 0 = not reached. submitted_ns is the closest to the decision.
+            events["action_stages"].attrs["clock_ns_to_unix_ns"] = time.time_ns() - time.perf_counter_ns()
             self._mode_dataset = events.create_dataset(
                 "mode_changes", shape=(0,), maxshape=(None,), chunks=(128,),
                 dtype=np.dtype([("sample_offset", "<u8"), ("mode", "u1")]), **compression,
@@ -1452,7 +1455,8 @@ class H5Recorder:
                             request_id: str = "", source_sample_index: Optional[int] = None,
                             latest_sample_index: Optional[int] = None,
                             target_sample_index: Optional[int] = None,
-                            range_end_sample_index: Optional[int] = None) -> None:
+                            range_end_sample_index: Optional[int] = None,
+                            clock_ns: tuple[Optional[int], ...] = ()) -> None:
         # Per-block signals and compact diagnostics are the normal timeline.
         # The event table is reserved for pulse lifecycle IDs, exceptional AO
         # outcomes, drain acknowledgements, and explicitly nonzero analog
@@ -1468,7 +1472,7 @@ class H5Recorder:
             stage=stage, controller=controller, requested_rate_hz=requested_rate_hz,
             reason=reason, request_id=request_id, source_sample_index=source_sample_index,
             latest_sample_index=latest_sample_index, target_sample_index=target_sample_index,
-            range_end_sample_index=range_end_sample_index, require_accepting=True)
+            range_end_sample_index=range_end_sample_index, clock_ns=clock_ns, require_accepting=True)
 
     def record_confirmed_fault_zero(self, *, sample_index: int, sample_count: int,
                                     generation: int, controller: str, reason: str) -> None:
@@ -1502,6 +1506,7 @@ class H5Recorder:
                              latest_sample_index: Optional[int] = None,
                              target_sample_index: Optional[int] = None,
                              range_end_sample_index: Optional[int] = None,
+                             clock_ns: tuple[Optional[int], ...] = (),
                              require_accepting: bool = False,
                              raise_on_overflow: bool = False) -> None:
         """Append in admission order; queued RecordBlocks may append after stop begins."""
@@ -1522,7 +1527,7 @@ class H5Recorder:
                     sample_index if source_sample_index is None else source_sample_index,
                     sample_index if latest_sample_index is None else latest_sample_index,
                     sample_index if target_sample_index is None else target_sample_index,
-                    -1 if range_end_sample_index is None else int(range_end_sample_index)))
+                    -1 if range_end_sample_index is None else int(range_end_sample_index), clock_ns))
 
     def _write_fired(self, start: int, stop: int) -> None:
         """Extend ao_fired_V with zeros, then copy in every committed pulse already on disk."""
@@ -1557,7 +1562,7 @@ class H5Recorder:
         start, end, generation, controller, reason = current
         self._pending_action_stages.append((
             start, generation, "zero_substituted", controller, 0.0, reason, "",
-            start, start, start, end,
+            start, start, start, end, (),
         ))
         self._open_fault_zero_range = None
 
@@ -1584,9 +1589,10 @@ class H5Recorder:
                 dataset.resize(start + len(rows), axis=0)
                 dataset[start:] = np.asarray([
                     (request_id.encode()[:32], generation, source, latest, target, sample, range_end,
-                     stage.encode()[:24], controller.encode()[:16], rate, reason.encode()[:96])
+                     stage.encode()[:24], controller.encode()[:16], rate, reason.encode()[:96],
+                     *(clock_ns[i] or 0 if i < len(clock_ns) else 0 for i in range(len(PULSE_CLOCK_FIELDS))))
                     for sample, generation, stage, controller, rate, reason, request_id, source, latest, target,
-                        range_end in rows
+                        range_end, clock_ns in rows
                 ], dtype=dataset.dtype)
             finally:
                 with self._action_stage_lock:
@@ -2377,6 +2383,7 @@ class ProcessingCore:
             target_sample_index=outcome.target_onset_sample_index,
             range_end_sample_index=outcome.end_sample_index,
             reason=outcome.reason or f"AO range [{outcome.start_sample_index}, {outcome.end_sample_index})",
+            clock_ns=outcome.clock_ns,
         )
 
     def process(
@@ -3157,18 +3164,19 @@ class FinitePulseAo:
                 and not state.transition_pending and state.fault is None
                 and state.generation == generation)
 
-    def _outcome(self, plan, controller, status, reason):
+    def _outcome(self, plan, controller, status, reason, clock_ns=()):
         self.publish(PulseAoOutcome(
             plan.pulse_id, plan.generation, plan.target_onset_sample_index,
             plan.target_onset_sample_index + plan.waveform_v.size, status, reason,
             plan.source_onset_sample_index, plan.target_onset_sample_index,
-            plan.latest_sample_index, controller))
+            plan.latest_sample_index, controller, clock_ns))
 
     def submit(self, plan, *, received_ns=None, processing_started_ns=None, unread_samples=None):
         submitted_ns = time.perf_counter_ns()
         snapshot = self.state.snapshot()
         if not self._allowed(snapshot, plan.generation) or not self._slot.acquire(blocking=False):
-            self._outcome(plan, snapshot.controller, "cancelled", "finite AO busy or not armed")
+            self._outcome(plan, snapshot.controller, "cancelled", "finite AO busy or not armed",
+                          (received_ns, processing_started_ns, submitted_ns))
             return
         self._pending.put_nowait((plan, snapshot.controller, received_ns,
                                   processing_started_ns, submitted_ns, unread_samples))
@@ -3251,7 +3259,9 @@ class FinitePulseAo:
                     self.state.fault(f"Could not return finite AO to zero: {exc}")
                     LOG.exception("Could not return finite AO to zero")
                 finally:
-                    self._outcome(plan, controller, status, reason)
+                    self._outcome(plan, controller, status, reason,
+                                  (received_ns, processing_started_ns, submitted_ns,
+                                   picked_ns, start_ns, started_ns))
                     self._slot.release()
                     if received_ns is not None:
                         LOG.info(

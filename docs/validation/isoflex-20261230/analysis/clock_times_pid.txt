@@ -1,0 +1,11 @@
+30 s, gaps 0; intended 60, fired 60, AI7 60, ISO-Flex output on AI0 60
+AI7 pulses without an output within 0.1 ms: 0 ; outputs without an AI7 pulse: 0
+output peak 1.056 V (1.037-1.069); area 102.7 V.us (94.5-107.7); trigger peak 4.170 V
+newest sample -> AI7: median 16.98, p95 19.15, max 19.35 ms
+60 fired pulses in the recording, 61 in the log, 60 with all six times identical
+first pulse decided at 2026-12-30 12:08:04.007004
+  ai_received -> processing_started: median 0.17, max 0.31 ms
+  processing_started -> submitted: median 3.64, max 6.33 ms
+  submitted -> worker_picked: median 0.40, max 1.02 ms
+  worker_picked -> ni_start_begin: median 0.11, max 0.20 ms
+  ni_start_begin -> ni_start_end: median 22.33, max 26.96 ms

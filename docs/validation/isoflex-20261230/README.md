@@ -36,4 +36,19 @@ Raw files stay local (gitignored).
 - Peak on AI0 1.053 V (1.046-1.062) at 20 kHz in the app, against 0.998 V at 100 kHz in the single pulse.
   Not explained; the two recordings scan the channels in a different order.
 
+## Run from the app's own page
+
+`20261230_115919_isoflex_test`: Rule on grounded AI1, 1 ms pulses, 31 s. 24 requested, 24 on AI7 and 24 out
+of the ISO-Flex at 1.05 V. Newest sample -> AI7: median 16.65, max 18.90 ms. Plot: `scripts/plot_app.py`.
+
+## Clock times saved in the recording
+
+`scripts/clock_run.py` (as the PID run, 30 s), with the version that saves the host clock per pulse in
+`events/action_stages`; checked with `scripts/check_clock.py`.
+
+- 60 of 60 pulses came out, and all six times of each are identical to the run log's. The log holds one more
+  pulse, fired outside the recording.
+- Newest sample -> AI7: median 16.98, p95 19.15, max 19.35 ms, as before the change.
+- Block received -> pulse submitted (just after the decision): about 3.8 ms; submitted -> board command: about 0.5 ms.
+
 Not covered: a realistic load, long runs, current mode.

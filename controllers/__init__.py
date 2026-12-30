@@ -1,4 +1,4 @@
-from .actuator import ActuatorResult, PulseActuator, PulseAoOutcome, PulseEvent, PulsePlan
+from .actuator import PULSE_CLOCK_FIELDS, ActuatorResult, PulseActuator, PulseAoOutcome, PulseEvent, PulsePlan
 from .base import Controller
 from .calibration import CausalEnvelope
 from .esn import EsnController
@@ -9,7 +9,7 @@ from .factory import (PID_CONTROLLER_DEFAULTS, RULE_CONTROLLER_DEFAULTS, build_c
                       complete_controller_settings, controller_settings_for)
 from .registry import controller_catalog, controller_definition, controller_definitions, controller_ids
 
-__all__ = ["ActuatorFeedback", "ActuatorResult", "CausalEnvelope", "Controller", "ControllerAction",
+__all__ = ["PULSE_CLOCK_FIELDS", "ActuatorFeedback", "ActuatorResult", "CausalEnvelope", "Controller", "ControllerAction",
            "controller_catalog",
            "PID_CONTROLLER_DEFAULTS", "RULE_CONTROLLER_DEFAULTS", "build_controller",
            "complete_controller_settings", "controller_settings_for",

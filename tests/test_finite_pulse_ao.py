@@ -149,6 +149,8 @@ def test_mock_replay_drives_pulses_through_the_finite_ao_worker(tmp_path):
             super().enqueue_ao_outcome(outcome)
 
     recorder = app.H5Recorder(config, {})
+    state.set_recording(True)
+    path = recorder.start("pulse-clock")
     core = Core(config, state, app.EsnRuntime(None, config), recorder, app.UiHub(1), None, app.Telemetry())
     daq = app.MockDaq(config, state, core, app.Telemetry())
     thread = threading.Thread(target=daq.run, daemon=True)
@@ -173,5 +175,17 @@ def test_mock_replay_drives_pulses_through_the_finite_ao_worker(tmp_path):
     finally:
         state.stop()
         thread.join(5)
+        core.drain_ao_notifications()
         recorder.close()
     assert not thread.is_alive()
+
+    # Each fired pulse keeps its host times in the recording, in the order they happened.
+    import h5py
+    with h5py.File(path) as f:
+        rows = f["events/action_stages"][:]
+        to_unix = int(f["events/action_stages"].attrs["clock_ns_to_unix_ns"])
+    fired = rows[rows["stage"] == b"ao_commit"]
+    assert fired.size
+    times = np.array([[row[name] for name in app.PULSE_CLOCK_FIELDS] for row in fired])
+    assert (times > 0).all() and (np.diff(times, axis=1) >= 0).all()
+    assert abs(times[0, 0] + to_unix - time.time_ns()) < 60e9
