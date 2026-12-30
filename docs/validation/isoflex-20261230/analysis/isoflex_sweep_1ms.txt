@@ -1,0 +1,3 @@
+set 5.00 V: trigger 4.171 V, output 0.0398 V (largest |AI0| 0.085 V)
+set 5.25 V: trigger 4.171 V, output 0.0400 V (largest |AI0| 0.074 V)
+trigger no longer rises, stopping

@@ -1,0 +1,3 @@
+fired 5, triggers seen 5; AI0 baseline -3.7 mV, sd 4.6 mV, extremes -0.031 / 0.919 V
+trigger 4.175 V; output (second half of pulse) mean 0.9118, min 0.9103, max 0.9139 V
+trigger -> output half height: 2 us (max 10); output width at half height: 98 us (90-100)

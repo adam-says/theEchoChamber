@@ -1,0 +1,4 @@
+50 s, gaps 0; intended 100, fired 100, AI7 100, ISO-Flex output on AI0 100
+AI7 pulses without an output within 0.1 ms: 0 ; outputs without an AI7 pulse: 0
+output peak 1.053 V (1.046-1.062); area 102.0 V.us (94.0-107.9); trigger peak 4.176 V
+newest sample -> AI7: median 17.08, p95 18.85, max 19.30 ms

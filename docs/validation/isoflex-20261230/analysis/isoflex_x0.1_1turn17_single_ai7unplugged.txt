@@ -1,0 +1,1 @@
+fired 1, triggers seen 0; AI0 baseline -3.7 mV, sd 4.8 mV, extremes -0.029 / 0.916 V

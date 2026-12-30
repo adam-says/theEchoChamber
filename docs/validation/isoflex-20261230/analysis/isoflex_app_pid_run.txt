@@ -1,0 +1,15 @@
+  width the app starts with (ms): 0.1
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  set_armed rejected: cannot arm until pid baseline calibration is complete
+  recording: True
+  telemetry: {'blocks': 6343, 'max_block_ms': 30.2646, 'late_blocks': 114, 'safety_trips': 0}
+  fault: None
