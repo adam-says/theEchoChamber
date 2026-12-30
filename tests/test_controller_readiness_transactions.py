@@ -224,3 +224,52 @@ def test_settings_revision_survives_generation_changes_switches_and_latest_edit(
     # intervening controller switches and later stimulus-generation change.
     state.set_armed(True)
     assert state.snapshot().armed
+
+
+def test_redoing_the_calibration_replaces_a_baseline_taken_during_an_abnormal_event():
+    state = _state()
+    config, core = _core(state)
+    rule = RuleController(
+        config.sample_rate, **_settings(),
+        envelope=CausalEnvelope(config.sample_rate, (100.0, 250.0), settle_s=0.0,
+                                calibration_s=5 * config.chunk_size / config.sample_rate))
+    core.controllers["rule"] = rule
+    position = 0
+
+    def run(blocks, amplitude):
+        nonlocal position
+        for _ in range(blocks):
+            _, _, _, reason = core.process(
+                _input_block(config, position) * amplitude, sample_index=position,
+                input_is_electrode_mV=True, input_roles=("CA3", "Cortex"),
+                input_labels=("CA3", "EC"), input_analysis_channel_index=1)
+            assert reason is None
+            position += config.chunk_size
+            if state.snapshot().transition_pending:  # the AO worker's part
+                state.acknowledge_drain(state.snapshot().generation)
+
+    run(8, amplitude=50.0)  # seizure-like event during calibration
+    seizure_mean = rule.envelope.baseline[0]
+    run(8, amplitude=1.0)
+    assert rule.envelope.baseline[0] == seizure_mean  # frozen until asked
+    state.set_armed(True)
+    with pytest.raises(ValueError, match="disarm"):
+        state.recalibrate()
+    state.set_armed(False)
+    run(2, amplitude=1.0)
+    state.recalibrate()
+    assert not state.snapshot().controller_calibrated
+    run(2, amplitude=1.0)
+    assert not state.snapshot().controller_calibrated
+    run(8, amplitude=1.0)
+    assert state.snapshot().controller_calibrated
+    assert rule.envelope.baseline[0] < seizure_mean / 10
+    assert state.snapshot().fault is None
+
+
+def test_recalibration_is_refused_when_there_is_no_baseline_to_redo():
+    state = _state()
+    state.set_controller_ready("periodic", True)
+    state.set_controller("periodic")
+    with pytest.raises(ValueError, match="no baseline"):
+        state.recalibrate()

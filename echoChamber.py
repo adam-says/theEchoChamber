@@ -755,6 +755,22 @@ class RuntimeState:
                 self._generation += 1
                 self._transition_pending = True
 
+    def recalibrate(self) -> None:
+        """Discard the frozen baseline and collect a new one, e.g. after a seizure-like event."""
+        with self._lock:
+            if self._armed:
+                raise ValueError("disarm output before redoing the baseline calibration")
+            if not controller_definition(self._controller).requires_calibration:
+                raise ValueError("the selected controller has no baseline calibration")
+            if not self._acquiring or self._mode != "closed-loop":
+                raise ValueError("start acquisition and closed-loop computation before calibrating")
+            self._calibration_epoch += 1
+            for item in controller_definitions():
+                if item.requires_calibration:
+                    self._controller_calibrated[item.controller_id] = False
+            self._generation += 1
+            self._transition_pending = True
+
     def begin_hardware_change(self) -> int:
         """Enter a drained open-loop boundary before changing acquisition hardware."""
         with self._lock:
@@ -3708,6 +3724,9 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                     if selection.analysis_channel_index != previous_index:
                         recorder.set_electrode_labels(
                             selection.electrode_labels, analysis_channel_index=selection.analysis_channel_index)
+                elif name == "recalibrate":
+                    state.recalibrate()
+                    LOG.info("Baseline calibration restarted by the user")
                 elif name == "set_hardware":
                     snapshot = state.snapshot()
                     if snapshot.recording:

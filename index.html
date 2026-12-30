@@ -434,6 +434,7 @@
                 <div id="controller-status" class="controller-status">No controller selected.</div>
                 <div id="controller-parameter-fields"></div>
                 <button id="apply-controller-settings" style="display:none" onclick="applyControllerSettings()">Apply controller settings</button>
+                <button id="btn-recalibrate" style="display:none" onclick="recalibrate()">Redo baseline calibration</button>
             </div>
             <div id="closed-loop-output-section" class="controls-group" style="display:none">
                 <label>Physical output</label>
@@ -1022,6 +1023,12 @@
             const selectedSpec = controllerCatalog.get(controllerId);
             if (renderedControllerId !== controllerId) populateControllerFields();
             if (applySettings) applySettings.style.display = selectedSpec?.parameters?.length ? 'block' : 'none';
+            const btnRecalibrate = document.getElementById('btn-recalibrate');
+            if (btnRecalibrate) {
+                btnRecalibrate.style.display = selectedSpec?.requires_calibration ? 'block' : 'none';
+                btnRecalibrate.disabled = isArmed || !isAcquiring || transitionPending || !!currentFault;
+                btnRecalibrate.title = isArmed ? 'Disarm output first' : 'Discard the baseline and record a new one (about 11 s)';
+            }
             if (controllerStatus) {
                 controllerStatus.textContent = currentFault ? `Fault · ${currentFault}` :
                     controllerId === 'none' ? 'No controller · preview and output disabled' :
@@ -1099,6 +1106,12 @@
         function setMode(modeText) {
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ command: 'set_mode', mode: modeText }));
+            }
+        }
+
+        function recalibrate() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ command: 'recalibrate' }));
             }
         }
 

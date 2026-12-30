@@ -309,9 +309,14 @@ The envelope smooths squared values over 10 ms. Rule and PID each need one
 second of settling and ten valid unstimulated seconds before they are ready.
 The rule controller triggers above 3 standard deviations and rearms below
 1.5. The PID controller requests a bounded rate from 0 to 2 Hz.
+Periodic pulsing (open-loop) ignores the input and pulses at a fixed frequency (up to
+20 Hz), as a control condition. It still needs Closed-Loop mode, because only that
+mode lets a controller drive the output.
 
 Rule and PID output stays disarmed until baseline calibration and the AO drain
-complete. You must arm explicitly. The hardware PID settings are zero-gain in
+complete. If something abnormal happens during calibration (a seizure-like event, for
+example), click **Redo baseline calibration**: it discards the baseline and collects a
+new one, also while recording, but only while disarmed. You must arm explicitly. The hardware PID settings are zero-gain in
 [`controller_configs/pid_hardware.json`](controller_configs/pid_hardware.json).
 The nonzero values in
 [`controller_configs/pid_synthetic_demo.json`](controller_configs/pid_synthetic_demo.json)
