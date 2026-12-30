@@ -1,0 +1,30 @@
+
+20261230_112436_dryrun_pid.h5
+  AI7 samples above 2.5 V per pulse: (array([2]), array([100]))
+  a 3-sample pulse (V): [-0.   -0.    1.7   5.    3.31  0.   -0.  ]
+  a 3-sample pulse (V): [-0.    0.    3.27  5.    1.74 -0.   -0.  ]
+  a 3-sample pulse (V): [-0.   -0.    3.38  5.    1.62  0.   -0.  ]
+  mean AI0 (mV), 5 samples before to 24 after the edge:
+    [-0.15 -0.12 -0.12 -0.09 -0.15  0.   -0.11 -0.22 -0.12 -0.14 -0.15 -0.13 -0.14 -0.12 -0.13 -0.11 -0.11 -0.13 -0.13 -0.12 -0.13 -0.19 -0.16 -0.11 -0.13 -0.15
+ -0.17 -0.12 -0.17 -0.11]
+  largest AI0 deviation: near pulses 2.96 mV, elsewhere 1.64 mV
+  pulse-to-pulse gaps (ms), smallest first: [496.35 497.2  497.5  497.55 497.7  497.7  497.7  498.05 498.35 498.45] median 500
+  mean z in blocks -2..+8 after pulse: [ 0.12 -0.24 -0.11 -0.03  0.03 -0.2   0.08 -0.   -0.05 -0.01  0.  ] overall sd 1.01
+
+20261230_112555_dryrun_rule.h5
+  AI7 samples above 2.5 V per pulse: (array([2]), array([41]))
+  mean AI0 (mV), 5 samples before to 24 after the edge:
+    [-0.07 -0.13 -0.13 -0.23 -0.1  -0.12 -0.15 -0.26 -0.14 -0.14 -0.09 -0.12 -0.1  -0.13 -0.15 -0.14 -0.16 -0.11 -0.24 -0.1  -0.14 -0.1  -0.14 -0.1  -0.09 -0.14
+ -0.18 -0.17 -0.15 -0.17]
+  largest AI0 deviation: near pulses 1.97 mV, elsewhere 1.64 mV
+  pulse-to-pulse gaps (ms), smallest first: [ 41.8   70.05  70.6  112.15 134.65 178.6  218.15 248.7  249.75 289.6 ] median 622
+  mean z in blocks -2..+8 after pulse: [ 2.76  0.34 -0.13  0.16  0.02 -0.01 -0.12 -0.02  0.02 -0.01 -0.14] overall sd 1.02
+
+20261230_112642_dryrun_esn.h5
+  AI7 samples above 2.5 V per pulse: (array([2]), array([12]))
+  a 3-sample pulse (V): [-0.   -0.    1.89  5.    3.12 -0.   -0.  ]
+  mean AI0 (mV), 5 samples before to 24 after the edge:
+    [-0.05 -0.14 -0.08 -0.16 -0.22 -0.11 -0.08  0.   -0.14 -0.3  -0.11 -0.22 -0.05 -0.19 -0.08 -0.3  -0.16 -0.19 -0.14 -0.08 -0.19 -0.19 -0.27 -0.19 -0.25 -0.22
+ -0.16 -0.05 -0.22 -0.19]
+  largest AI0 deviation: near pulses 0.99 mV, elsewhere 1.64 mV
+  pulse-to-pulse gaps (ms), smallest first: [ 580.1   640.45  710.4   771.05  861.35  909.5  1139.25 1481.   1568.45 1979.4 ] median 910

@@ -215,6 +215,7 @@ def _make_armed_discontinuity_core():
     }
     config = app.dataclasses.replace(make_config(), controller="rule", controller_settings=settings)
     state = app.RuntimeState(
+        trigger_duration_ms=5.0,  # long enough to continue into the next block
         esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True}, controller_settings=settings,

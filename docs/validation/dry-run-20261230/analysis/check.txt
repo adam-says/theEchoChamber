@@ -1,0 +1,24 @@
+
+20261230_112436_dryrun_pid.h5: 50 s, gaps 0
+  intended 100, fired 100, seen on AI7 100, on AI1 100
+  AI0: std 0.247 mV, range -2.73 to 2.86 mV
+  AI7 samples above 1 V per pulse {2: 96, 3: 4} (0.050 ms each); peak 5.00-5.00 V
+  AI0 largest swing from its median around pulses: 2.96 mV
+  latest sample -> AI7: median 15.90, p95 16.86, min 13.00, max 17.10 ms
+  source sample -> AI7: median 25.85, p95 26.80, min 22.95, max 27.05 ms
+
+20261230_112555_dryrun_rule.h5: 30 s, gaps 0
+  intended 41, fired 41, seen on AI7 41, on AI1 41
+  AI0: std 0.247 mV, range -1.75 to 2.20 mV
+  AI7 samples above 1 V per pulse {2: 41} (0.050 ms each); peak 5.00-5.00 V
+  AI0 largest swing from its median around pulses: 1.97 mV
+  latest sample -> AI7: median 15.70, p95 17.05, min 11.40, max 17.10 ms
+  source sample -> AI7: median 20.55, p95 24.95, min 14.75, max 26.90 ms
+
+20261230_112642_dryrun_esn.h5: 30 s, gaps 0
+  intended 12, fired 12, seen on AI7 12, on AI1 12
+  AI0: std 0.247 mV, range -1.42 to 1.21 mV
+  AI7 samples above 1 V per pulse {2: 11, 3: 1} (0.050 ms each); peak 5.00-5.00 V
+  AI0 largest swing from its median around pulses: 0.99 mV
+  latest sample -> AI7: median 16.03, p95 17.00, min 14.25, max 17.05 ms
+  source sample -> AI7: median 24.30, p95 26.03, min 15.95, max 26.50 ms

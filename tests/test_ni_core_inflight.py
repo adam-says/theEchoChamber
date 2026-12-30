@@ -187,6 +187,7 @@ def test_h5_ao_outcome_preserves_original_origin_and_both_absolute_range_bounds(
         esn_ready=False, start_paused=False, electrode_labels=("CA3", "EC"), analysis_channel_index=1,
         pulse_threshold_std=3.0, pulse_window_sec=10.0, controller="rule",
         controller_ready={"esn": False, "rule": True, "pid": True},
+        trigger_duration_ms=5.0,  # long enough to continue into the next block
     )
     state.set_stim("threshold_pulse", 0.5)
     state.set_mode("closed-loop")
