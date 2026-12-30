@@ -236,8 +236,11 @@ class AppConfig:
     @property
     def physical_ai_channels(self) -> tuple[str, ...]:
         channels = tuple(self._physical(c) for c in self.ai_channels)
+        # NI rejects a channel listed twice, so an LFP input takes priority over the monitor.
         if self.actual_stim_monitor_channel:
-            channels += (self._physical(self.actual_stim_monitor_channel),)
+            monitor = self._physical(self.actual_stim_monitor_channel)
+            if monitor not in channels:
+                channels += (monitor,)
         return channels
 
     @property
@@ -3954,7 +3957,8 @@ def config_from_args(args: argparse.Namespace) -> AppConfig:
         ws_port=args.port,
         mock_replay=mock_replay,
         mock_replay_data=replay_data,
-        actual_stim_monitor_channel=args.stim_monitor_ai,
+        # A replay has no monitor input to record.
+        actual_stim_monitor_channel=(args.stim_monitor_ai or None) if mock_replay is None else None,
         # Real hardware waits for an explicit Play action so the detected board
         # and channel mapping can be reviewed in Advanced Settings first.
         start_paused=(args.start_paused or mock_replay is None),

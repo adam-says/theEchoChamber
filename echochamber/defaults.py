@@ -28,7 +28,7 @@ def load_defaults(path: Path = DEFAULTS_PATH) -> ApplicationDefaults:
         raise ValueError("unsupported application defaults format")
     required = {
         "paths": ("model_artifact", "mock_replay", "hardware_profile", "record_dir"),
-        "acquisition": ("device", "ai_channels", "ao_channel", "amplifier_gain", "sample_rate_hz",
+        "acquisition": ("device", "ai_channels", "ao_channel", "stim_monitor_ai", "amplifier_gain", "sample_rate_hz",
                         "processing_block_ms", "terminal_configuration"),
         "esn": ("passthrough_dc_block_hz", "pulse_threshold_std", "pulse_window_sec",
                 "pulse_polarity", "backend"),

@@ -256,6 +256,10 @@ pauses acquisition until a device and its two AI channels and AO trigger channel
 are selected in Advanced Settings. `--device`, `--ai`, and `--ao` remain
 available for reproducible scripted runs.
 
+Wire the AO output to `ai7` as well as to the isolator: by default it is recorded
+as `signals/actual_stim_monitor_V`, the pulse that physically went out. Use
+`--stim-monitor-ai <channel>` for another input, or `--stim-monitor-ai ""` for none.
+
 The profile records these confirmed-pending-test assumptions: amplifier gain
 10, one AO volt per ESN physical output unit, absolute
 pulse polarity, and the current ISO-Flex-oriented safety values. The application

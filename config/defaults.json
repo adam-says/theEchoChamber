@@ -10,6 +10,7 @@
     "device": null,
     "ai_channels": ["ai0", "ai1"],
     "ao_channel": "ao0",
+    "stim_monitor_ai": "ai7",
     "amplifier_gain": [10.0, 10.0],
     "ao_command_gain_v_per_esn_unit": 1.0,
     "analysis_channel_index": 0,

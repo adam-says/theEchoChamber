@@ -32,7 +32,9 @@ def build_parser(*, defaults: ApplicationDefaults,
                         help="override amplifier output gains; logged as pending test on real hardware")
     parser.add_argument("--ao-command-gain", type=float,
                         help="override NI AO volts per controller output unit; logged on real hardware")
-    parser.add_argument("--stim-monitor-ai", help="optional AI channel measuring actual stimulus")
+    parser.add_argument("--stim-monitor-ai", default=acquisition["stim_monitor_ai"],
+                        help="AI channel wired to the AO output, recorded as the actual stimulus "
+                             "(default: %(default)s; pass \"\" to turn it off)")
     parser.add_argument("--terminal-config", default=acquisition["terminal_configuration"], choices=("DIFFERENTIAL", "RSE", "NRSE"))
     parser.add_argument("--sample-rate", type=int, default=acquisition["sample_rate_hz"])
     parser.add_argument("--processing-block-ms", type=float, default=acquisition["processing_block_ms"],
