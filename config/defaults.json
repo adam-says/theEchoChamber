@@ -11,7 +11,7 @@
     "ai_channels": ["ai0", "ai1"],
     "ao_channel": "ao0",
     "stim_monitor_ai": "ai7",
-    "amplifier_gain": [10.0, 10.0],
+    "amplifier_gain": [100.0, 100.0],
     "ao_command_gain_v_per_esn_unit": 1.0,
     "analysis_channel_index": 0,
     "sample_rate_hz": 20000,
@@ -25,15 +25,16 @@
   },
   "esn": {
     "passthrough_dc_block_hz": 0.5,
-    "pulse_threshold_std": 3.0,
+    "pulse_threshold_std": 4.0,
     "pulse_window_sec": 10.0,
     "pulse_polarity": "absolute",
     "backend": "auto"
   },
   "trigger": {
-    "duration_ms": 0.1,
+    "level_v": 5.0,
+    "duration_ms": 1.0,
     "polarity": "active_high",
-    "refractory_s": 0.01
+    "refractory_s": 0.005
   },
   "recording": {
     "logger_queue_blocks": 2000,

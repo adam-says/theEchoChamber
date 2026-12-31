@@ -8,7 +8,7 @@ Until the isolator output conversion is calibrated, monitor NI AO command volts 
 
 | Item | Current assumption | Evidence status |
 | --- | --- | --- |
-| MultiClamp output gain | The runtime profile says 10. The reported setting says 100 mV/mV. | UNVERIFIED. Measure and record the actual amplifier display and a known input. |
+| MultiClamp output gain | The runtime profile says 100, as the research team reported on 2026-12-31. | UNVERIFIED. Measure and record the actual amplifier display and a known input. |
 | Electrode input conversion | ABF replay data is already in mV. Live volts convert with `1000 / amplifier_gain`. | UNVERIFIED on the NI rig. Do not apply live gain to imported ABF data. |
 | AO voltage conversion | The software command is AO volts. Isolator output conversion is unresolved. | UNVERIFIED. Calibrate with a scope and dummy load before connecting an isolator. |
 | Channel mapping | AI0 is CA3 and AI1 is Cortex or EC in the imported files. | UNVERIFIED on the rig. Confirm with a known signal before enabling feedback. |
@@ -71,7 +71,7 @@ Use the form at the end of this document for every stage. Enter `UNVERIFIED` unt
 2. Confirm that the physical CA3 input appears on the channel labeled CA3 and that EC appears on the Cortex role.
 3. Record the MultiClamp display setting, expected gain, measured volts at the DAQ, and reported electrode mV.
 4. Repeat the measurement at two amplitudes and at the second channel.
-5. Resolve the reported gain of 10 versus 100 mV/mV with the amplifier operator before enabling a controller.
+5. Confirm the gain of 100 mV/mV with the amplifier operator before enabling a controller.
 
 **Pass:** The measured live conversion and channel labels agree with the calibrated values recorded in the hardware profile. Imported ABF values remain in their recorded mV scale and receive no second gain conversion.
 

@@ -19,7 +19,7 @@
       "requires_calibration": true,
       "parameters": [
         {"key": "lower_z", "label": "Lower SD", "kind": "number", "default": 1.5, "minimum": 0, "maximum": 20, "step": 0.1},
-        {"key": "upper_z", "label": "Upper SD", "kind": "number", "default": 3.0, "minimum": 0.1, "maximum": 20, "step": 0.1},
+        {"key": "upper_z", "label": "Upper SD", "kind": "number", "default": 8.0, "minimum": 0.1, "maximum": 20, "step": 0.1},
         {"key": "band_hz", "label": "Filter band (Hz)", "kind": "number_pair", "default": [100.0, 250.0], "minimum": 1, "maximum": 10000, "step": 1}
       ]
     },
@@ -31,10 +31,10 @@
       "constructor": "sample_rate",
       "requires_calibration": true,
       "parameters": [
-        {"key": "kp", "label": "Kp", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
+        {"key": "kp", "label": "Kp", "kind": "number", "default": 2.0, "minimum": 0, "step": 0.01},
         {"key": "ki", "label": "Ki", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
         {"key": "kd", "label": "Kd", "kind": "number", "default": 0.0, "minimum": 0, "step": 0.01},
-        {"key": "target_z", "label": "Target z", "kind": "number", "default": 0.0, "step": 0.1},
+        {"key": "target_z", "label": "Target z", "kind": "number", "default": 8.0, "step": 0.1},
         {"key": "direction", "label": "Direction", "kind": "choice", "default": 1, "choices": [1, -1]},
         {"key": "max_rate_hz", "label": "Maximum rate (Hz)", "kind": "number", "default": 2.0, "minimum": 0, "maximum": 2, "step": 0.1},
         {"key": "update_ms", "label": "Update interval (ms)", "kind": "number", "default": 5.0, "minimum": 0.05, "step": 0.05},
@@ -50,7 +50,7 @@
       "constructor": "esn_bridge",
       "requires_calibration": false,
       "parameters": [
-        {"key": "pulse_threshold_std", "label": "Threshold (SD)", "kind": "number", "default": 3.0, "minimum": 0.1, "maximum": 20, "step": 0.1, "target": "runtime"},
+        {"key": "pulse_threshold_std", "label": "Threshold (SD)", "kind": "number", "default": 4.0, "minimum": 0.1, "maximum": 20, "step": 0.1, "target": "runtime"},
         {"key": "pulse_window_sec", "label": "Baseline (s)", "kind": "number", "default": 10.0, "minimum": 1, "maximum": 120, "step": 1, "target": "runtime"},
         {"key": "pulse_polarity", "label": "Detection polarity", "kind": "choice", "default": "absolute", "choices": ["absolute", "positive", "negative"], "target": "runtime"}
       ]

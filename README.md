@@ -157,7 +157,8 @@ instead faulted in ESN stimulation. No cause is established.
 - Input and target scaling are separate in the corrected training path.
 - The 20 kHz input is anti-aliased, decimated to 2 kHz, causally low-pass
   filtered, evaluated by the ESN, and causally returned to 20 kHz.
-- Stimulation starts off, at gain zero, and unarmed. Arming is explicit and is
+- Stimulation starts unarmed, with no controller selected and the trigger set to 5 V, 1 ms and
+  a 5 ms minimum interval (`trigger` in `config/defaults.json`). Arming is explicit and is
   cleared by control mode, acquisition stop, stimulation off/zero, or a fault.
 - AO outcomes record immutable pulse origins and absolute sample ranges. The
   runtime retains unresolved writes until the scheduler confirms commitment or
@@ -258,13 +259,13 @@ available for reproducible scripted runs.
 
 Wire the AO output to `ai7` as well as to the isolator: by default it is recorded
 as `signals/actual_stim_monitor_V`, the pulse that physically went out. The same
-channel hides the stimulation artifact from Rule, PID and Test: samples during the pulse
-and for `stimulation_recovery_ms` (5 ms) after it are ignored. Without AI7 wired to AO0
-nothing is hidden. The ESN controller does not use this mask. Use
+channel hides the stimulation artifact from Rule, PID, ESN and Test: samples during the pulse
+and for `stimulation_recovery_ms` (5 ms) after it are ignored (ESN sees the last clean
+sample instead). Without AI7 wired to AO0 nothing is hidden. Use
 `--stim-monitor-ai <channel>` for another input, or `--stim-monitor-ai ""` for none.
 
 The profile records these confirmed-pending-test assumptions: amplifier gain
-10, one AO volt per ESN physical output unit, absolute
+100 on both channels, one AO volt per ESN physical output unit, absolute
 pulse polarity, and the current ISO-Flex-oriented safety values. The application
 warns but does not refuse the run. Command-line calibration/safety overrides are
 also permitted and logged.
@@ -318,8 +319,12 @@ The rule and PID controllers use a causal envelope from 100 to 250 Hz on the
 selected input.
 The envelope smooths squared values over 10 ms. Rule and PID each need one
 second of settling and ten valid unstimulated seconds before they are ready.
-The rule controller triggers above 3 standard deviations and rearms below
-1.5. The PID controller requests a bounded rate from 0 to 2 Hz.
+The rule controller triggers above 8 standard deviations and rearms below
+1.5. The PID controller requests a bounded rate from 0 to 2 Hz (default Kp 2, Ki and Kd 0,
+target 8 SD). The ESN threshold is 4 SD. These defaults were tuned on one slice
+([Rule and PID](docs/validation/closedloop-tuning-20261230/README.md); the ESN threshold comes
+from the 2026-12-30 slice analysis, which is kept outside this repository), so check them on
+each new slice.
 Periodic pulsing (open-loop) ignores the input and pulses at a fixed frequency (up to
 20 Hz), as a control condition. It still needs Closed-Loop mode, because only that
 mode lets a controller drive the output.
@@ -334,7 +339,8 @@ stop. There is no maximum duration.
 Rule and PID output stays disarmed until baseline calibration and the AO drain
 complete. If something abnormal happens during calibration (a seizure-like event, for
 example), click **Redo baseline calibration**: it discards the baseline and collects a
-new one, also while recording, but only while disarmed. You must arm explicitly. The hardware PID settings are zero-gain in
+new one, also while recording, but only while disarmed. You must arm explicitly. For a PID that never pulses until
+you set its gains, load the zero-gain
 [`controller_configs/pid_hardware.json`](controller_configs/pid_hardware.json).
 The nonzero values in
 [`controller_configs/pid_synthetic_demo.json`](controller_configs/pid_synthetic_demo.json)

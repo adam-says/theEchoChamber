@@ -8,7 +8,7 @@ from .types import (ControllerAction, ControllerDiagnostics, ControllerInput, Co
 
 
 class RuleController:
-    """Upper 3 SD trigger with lower 1.5 SD re-arm hysteresis."""
+    """Trigger at the upper threshold; re-arm once activity falls to the lower one."""
     name = "rule"
 
     def __init__(self, sample_rate_hz: float, *, upper_z: float = 3.0, lower_z: float = 1.5,

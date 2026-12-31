@@ -13,6 +13,7 @@ class EsnController:
 
     def __init__(self, bridge: EchoChamberEsnBridge):
         self.bridge = bridge
+        self._last_clean: np.ndarray | None = None
 
     def configure(self, **kwargs) -> None:
         self.bridge.configure(**kwargs)
@@ -23,18 +24,34 @@ class EsnController:
 
     def reset(self, *, keep_calibration: bool = False) -> None:
         self.bridge.reset()
+        self._last_clean = None
 
     def drain(self) -> None:
         return None
+
+    def _without_artifacts(self, data: ControllerInput) -> np.ndarray:
+        """Hold the last clean sample while a stimulus lasts.
+
+        Otherwise each artifact raises the rolling threshold for a whole baseline window.
+        """
+        samples = data.samples_mv
+        stim = data.stimulated_mask
+        if stim is not None and np.any(stim):
+            stim = np.asarray(stim, dtype=bool)
+            held = np.zeros(samples.shape[0]) if self._last_clean is None else self._last_clean
+            last = np.maximum.accumulate(np.where(stim, -1, np.arange(stim.size)))
+            samples = np.where(last < 0, held[:, None], samples[:, last])
+        self._last_clean = samples[:, -1].copy()
+        return samples
 
     def step(self, data: ControllerInput) -> StepResult:
         if data.samples_mv.ndim != 2 or data.samples_mv.shape[1] != self.bridge.runtime_chunk_size:
             raise ValueError("input block shape does not match ESN bridge runtime chunk size")
         if not np.all(data.validity_mask):
-            self.bridge.reset()
+            self.reset()
             action = ControllerAction()
         else:
-            self.bridge.process(data.samples_mv, ctx_index=data.analysis_channel_index, render_legacy=False)
+            self.bridge.process(self._without_artifacts(data), ctx_index=data.analysis_channel_index, render_legacy=False)
             details = self.bridge.detailed_diagnostics()
             if self.bridge.stim_mode == "off":
                 action = ControllerAction()

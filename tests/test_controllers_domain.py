@@ -575,6 +575,34 @@ class _FakeEsnStreamer:
         return values[ctx_index:ctx_index + 1].copy()
 
 
+def test_esn_ignores_stimulus_artifacts_including_across_blocks():
+    bridge = EchoChamberEsnBridge(_FakeEsnStreamer(), runtime_chunk_size=100,
+        sample_rate=1000, passthrough_dc_block_hz=0, pulse_threshold_std=1,
+        pulse_window_sec=1.0)
+    bridge.configure(stim_mode="threshold_pulse", stim_gain=1)
+    controller = EsnController(bridge)
+
+    def step(x, start, stim=None):
+        mask = np.zeros(100, bool) if stim is None else stim
+        return controller.step(ControllerInput(np.vstack((np.zeros(100), x)), start, 1000, 1,
+            np.ones(100, bool), mask, ("CA3", "EC"), ("CA3", "EC"), start + 99, "EC", 1))
+
+    for start in range(0, 1000, 100):
+        step(np.zeros(100), start)
+    first, second = np.full(100, 2.0), np.full(100, 3.0)
+    first[95:], second[:5] = -1000, -1000
+    step(first, 1000, np.arange(100) >= 95)
+    np.testing.assert_array_equal(bridge.detailed_diagnostics().model_output[0], np.full(100, 2.0))
+    step(second, 1100, np.arange(100) < 5)
+    np.testing.assert_array_equal(bridge.detailed_diagnostics().model_output[0], np.r_[np.full(5, 2.0), np.full(95, 3.0)])
+    for start in range(1200, 1700, 100):  # past the minimum pulse interval
+        step(np.full(100, 3.0), start)
+    # Without the mask the artifact would lift the threshold far above this event.
+    event = np.full(100, 3.0)
+    event[50] = 20
+    assert step(event, 1700).action.pulse_sample_indices == (1750,)
+
+
 def test_esn_threshold_routes_through_shared_pulse_renderer_and_parity_is_preserved():
     bridge = EchoChamberEsnBridge(_FakeEsnStreamer(), runtime_chunk_size=100,
         sample_rate=1000, passthrough_dc_block_hz=0, pulse_threshold_std=1,

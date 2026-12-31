@@ -184,8 +184,6 @@ class AppConfig:
     source_channel_regions: Optional[tuple[str, str]] = None
     # MultiClamp Primary Output voltage gain (output mV / electrode mV).
     # Electrode-referred input is therefore DAQ_V * 1000 / gain, in mV.
-    # CONFIRMED PENDING TEST: use gain 10 until the reported "100 mV/mV"
-    # setting (which would imply gain 100) is checked on the amplifier.
     amplifier_gain: tuple[float, float] = tuple(_ACQUISITION_DEFAULTS["amplifier_gain"])
     # AO remains a voltage command. This maps one numeric ESN output unit
     # (currently assumed to be mV) to NI AO volts before the UI stim gain.
@@ -389,14 +387,14 @@ class RuntimeState:
                  trigger_duration_ms: float = _TRIGGER_DEFAULTS["duration_ms"],
                  trigger_polarity: str = _TRIGGER_DEFAULTS["polarity"],
                  trigger_refractory_s: float = _TRIGGER_DEFAULTS["refractory_s"],
-                 finite_output: bool = False) -> None:
+                 finite_output: bool = False, stim_gain: float = 0.0) -> None:
         self._lock = threading.RLock()
         self._running = True
         self._acquiring = not start_paused
         self._recording = False
         self._mode = "control"
-        self._stim_mode = "off"
-        self._stim_gain = 0.0
+        self._stim_mode = "threshold_pulse" if stim_gain > 0 and controller != "none" else "off"
+        self._stim_gain = float(stim_gain)
         self.finite_output = finite_output
         self._loaded_waveform_key = None
         self._pulse_threshold_std = pulse_threshold_std
@@ -4144,6 +4142,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         trigger_polarity=config.trigger_polarity,
         trigger_refractory_s=config.trigger_refractory_s,
         finite_output=True,
+        stim_gain=min(_TRIGGER_DEFAULTS["level_v"], config.safety.max_command_v),
     )
     telemetry = Telemetry()
     hub = UiHub(config.ui_queue_packets)

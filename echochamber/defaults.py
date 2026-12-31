@@ -32,7 +32,7 @@ def load_defaults(path: Path = DEFAULTS_PATH) -> ApplicationDefaults:
                         "processing_block_ms", "terminal_configuration"),
         "esn": ("passthrough_dc_block_hz", "pulse_threshold_std", "pulse_window_sec",
                 "pulse_polarity", "backend"),
-        "trigger": ("duration_ms", "polarity", "refractory_s"),
+        "trigger": ("level_v", "duration_ms", "polarity", "refractory_s"),
         "recording": ("logger_queue_blocks", "batch_s", "flush_s"),
         "interface": ("host", "port", "visual_downsample", "update_interval_s",
                       "queue_packets", "open_browser", "start_paused"),
