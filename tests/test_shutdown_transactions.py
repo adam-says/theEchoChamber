@@ -79,6 +79,8 @@ class ShutdownTransactionTests(unittest.IsolatedAsyncioTestCase):
             error = None
 
         class Recorder:
+            duration_reached = False
+
             def __init__(self, *_args, **_kwargs):
                 self.closed = False
 

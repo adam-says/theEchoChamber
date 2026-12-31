@@ -4,7 +4,8 @@ from __future__ import annotations
 import numpy as np
 
 from esn_bridge import EchoChamberEsnBridge
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
+from .types import (ControllerAction, ControllerDiagnostics, ControllerInput, ControllerPlot,
+                    PlotTrace, StepResult)
 
 
 class EsnController:
@@ -50,4 +51,12 @@ class EsnController:
         diag = ControllerDiagnostics(self.name, True, True, float("nan"), float("nan"), float("nan"),
             float("nan"), details.pulse_threshold, details.pulse_peak, 0.0, "active", data.generation,
             "threshold event" if details.pulse_fired else "")
-        return StepResult(action, diag)
+        # The conditioned output is what the bridge compares with its threshold.
+        waveform = (np.full(data.samples_mv.shape[1], np.nan) if details.conditioned_output is None
+                    else details.conditioned_output.reshape(-1))
+        traces = [PlotTrace("ESN output", waveform)]
+        if self.bridge.pulse_polarity != "negative":
+            traces.append(PlotTrace("Threshold +", details.pulse_threshold))
+        if self.bridge.pulse_polarity != "positive":
+            traces.append(PlotTrace("Threshold −", -details.pulse_threshold))
+        return StepResult(action, diag, ControllerPlot("ESN generated waveform (offset removed)", tuple(traces)))

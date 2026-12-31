@@ -3,7 +3,8 @@ from __future__ import annotations
 import numpy as np
 
 from .calibration import CausalEnvelope
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
+from .types import (ControllerAction, ControllerDiagnostics, ControllerInput, ControllerPlot,
+                    PlotTrace, StepResult)
 
 
 class PIDController:
@@ -155,4 +156,8 @@ class PIDController:
             bool(np.all(self.envelope.feature_valid_mask)), self.envelope.feature_recovery_samples,
             self.envelope.feature_recovery_remaining_samples, self.envelope.last_stimulated_sample_count,
             self.envelope.last_feature_invalid_sample_count)
-        return StepResult(action, diag)
+        return StepResult(action, diag, ControllerPlot(
+            "Activity envelope (SD above baseline, left) and requested pulse rate (Hz, right)", (
+                PlotTrace("Activity", z),
+                PlotTrace("Target", self.target_z),
+                PlotTrace("Requested rate (Hz)", np.full(z.size, self.rate), axis="right"))))

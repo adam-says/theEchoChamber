@@ -62,6 +62,26 @@ class ControllerDiagnostics:
 
 
 @dataclass(frozen=True)
+class PlotTrace:
+    """One line in the controller plot.
+
+    An array with one value per input sample is drawn as a waveform (NaN leaves a
+    gap); a single number is drawn as a dashed horizontal line.
+    """
+    label: str
+    values: np.ndarray | float
+    axis: Literal["left", "right"] = "left"
+
+
+@dataclass(frozen=True)
+class ControllerPlot:
+    """What the third chart shows while this controller runs. Display only."""
+    title: str
+    traces: tuple[PlotTrace, ...]
+
+
+@dataclass(frozen=True)
 class StepResult:
     action: ControllerAction
     diagnostics: ControllerDiagnostics
+    plot: ControllerPlot | None = None

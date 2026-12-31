@@ -26,7 +26,8 @@ import math
 
 import numpy as np
 
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
+from .types import (ControllerAction, ControllerDiagnostics, ControllerInput, ControllerPlot,
+                    PlotTrace, StepResult)
 
 
 class NewControllerTemplate:
@@ -149,4 +150,10 @@ class NewControllerTemplate:
             stimulated_sample_count=int(np.count_nonzero(stimulated)),
             feature_invalid_sample_count=int(np.count_nonzero(~valid | ~np.isfinite(selected))),
         )
-        return StepResult(action, diagnostics)
+        # Third chart: whatever helps you see why this controller fires. Arrays (one value
+        # per sample) are drawn as waveforms, single numbers as dashed lines.
+        plot = ControllerPlot("Selected input (mV)", (
+            PlotTrace("Input", selected),
+            PlotTrace("Threshold", self.threshold_mv),
+        ))
+        return StepResult(action, diagnostics, plot)

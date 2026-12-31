@@ -21,6 +21,29 @@ The output is a `ControllerAction`. Pulse controllers return either absolute
 those requests into stimulus-isolator triggers and records the controller ID,
 analysis channel, and active settings whenever physical output is armed.
 
+## Choose what the third chart shows
+
+`StepResult` takes an optional third value, a `ControllerPlot`: a title and a tuple
+of `PlotTrace(label, values, axis)`.
+
+- An array with one value per input sample is drawn as a waveform (up to four; NaN
+  leaves a gap).
+- A single number is drawn as a dashed horizontal line, for example a threshold.
+- `axis="right"` puts a trace on its own scale on the right.
+
+```python
+return StepResult(action, diagnostics, ControllerPlot("Filtered signal (mV)", (
+    PlotTrace("Filtered", filtered),
+    PlotTrace("Threshold", self.threshold_mv),
+)))
+```
+
+The plot is display only: it is not saved in the recording. A mistake in it shows as
+"Plot error" in the chart title and never stops acquisition or stimulation. Leave it
+out if there is nothing useful to draw.
+
+## Example and registration
+
 The template is a complete working example: it requests one pulse after the
 selected input remains above 0 mV continuously for 10 ms, then waits for the
 signal to return to 0 mV or below before re-arming. It demonstrates state that

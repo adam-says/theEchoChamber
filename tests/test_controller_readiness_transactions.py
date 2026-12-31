@@ -273,3 +273,49 @@ def test_recalibration_is_refused_when_there_is_no_baseline_to_redo():
     state.set_controller("periodic")
     with pytest.raises(ValueError, match="no baseline"):
         state.recalibrate()
+
+
+@pytest.mark.parametrize("monitor_wired", [True, False])
+def test_the_stimulation_artifact_on_ai7_does_not_trigger_the_rule_controller(monitor_wired):
+    state = _state()
+    config, core = _core(state)
+    rule = RuleController(
+        config.sample_rate, **(_settings() | {"upper_z": 8.0}),
+        envelope=CausalEnvelope(config.sample_rate, (100.0, 250.0), settle_s=0.0, calibration_s=0.2))
+    core.controllers["rule"] = rule
+    fs, chunk = config.sample_rate, config.chunk_size
+    noise = np.random.default_rng(1).normal(0.0, 0.02, size=(2, fs))
+    monitor = np.zeros(fs)
+    onset = fs // 2 + chunk - 7  # the pulse crosses a block boundary
+    noise[1, onset:onset + 20] = -25.0  # artifact as measured on the rig: 1 ms, then a small tail
+    noise[1, onset + 20:onset + 40] = -0.2
+    monitor[onset:onset + 20] = 4.17 * state.snapshot().stim_gain / 5
+    pulses, masked = [], 0
+    original = rule.step
+
+    def step(inp):
+        nonlocal masked
+        masked += int(np.count_nonzero(inp.stimulated_mask))
+        result = original(inp)
+        pulses.extend(result.action.pulse_sample_indices)
+        return result
+
+    rule.step = step
+    for first in range(0, fs, chunk):
+        rows = [noise[:, first:first + chunk]] + ([monitor[None, first:first + chunk]] if monitor_wired else [])
+        core.process(np.vstack(rows), sample_index=first, input_is_electrode_mV=True,
+                     input_roles=("CA3", "Cortex"), input_labels=("CA3", "EC"), input_analysis_channel_index=1)
+    assert rule.envelope.baseline is not None
+    if monitor_wired:
+        assert masked == 20 + round(config.stimulation_recovery_ms * fs / 1000)
+        assert pulses == []
+    else:
+        assert masked == 0
+        assert pulses and pulses[0] >= onset
+
+
+def test_the_artifact_mask_does_not_outlive_a_restarted_sample_count():
+    _, core = _core(_state())
+    high = np.full((3, 100), 5.0)
+    assert core._artifact_mask(high, 1_000_000, 5.0).all()
+    assert not core._artifact_mask(np.zeros((3, 100)), 0, 5.0).any()

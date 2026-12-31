@@ -21,7 +21,7 @@ def _blocks(config: app.AppConfig) -> list[app.RecordBlock]:
     generations = (1, 1, 2, 2, 3)
     blocks = []
     for index, (start, mode, controller, generation) in enumerate(
-            zip(starts, modes, controllers, generations, strict=True)):
+            zip(starts, modes, controllers, generations)):
         count = config.chunk_size
         ai = np.vstack((
             np.full(count, 0.01 * (index + 1)),

@@ -436,6 +436,7 @@ def _make_display_publisher():
     core._display_interpretation_signature = None
     core._ui_input_signature = ("CA3", "EC", "CA3", "Cortex", 1, "electrode_mV")
     core._last_diagnostics = {}
+    core._controller_plot = None
     core._input_source_kind = "electrode_mV"
     core.sample_index = 1
     core.last_ui_ns = 0

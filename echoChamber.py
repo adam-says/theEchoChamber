@@ -1152,6 +1152,8 @@ class H5Recorder:
         self._close_lock = threading.Lock()
         self._shutdown_sentinel_sent = False
         self._recording_open = False
+        self._samples_left: Optional[int] = None  # None: record until stopped
+        self.duration_reached = False
         self._submit_stats_lock = threading.Lock()
         self._submit_count = 0
         self._submit_wait_total_ns = 0
@@ -1225,7 +1227,11 @@ class H5Recorder:
             raise ValueError("recording name must contain at least one letter or number")
         return cleaned
 
-    def start(self, custom_name: Optional[str] = None) -> Path:
+    def start(self, custom_name: Optional[str] = None, duration_s: float = 0.0) -> Path:
+        """Open a new file; ``duration_s`` above 0 ends it after that much recorded data."""
+        if (isinstance(duration_s, bool) or not isinstance(duration_s, (int, float))
+                or not math.isfinite(duration_s) or duration_s < 0):
+            raise ValueError("recording duration must be a number of seconds, 0 or more")
         with self._lock:
             if self._accepting or self._file:
                 raise RuntimeError("recording is already active")
@@ -1400,6 +1406,8 @@ class H5Recorder:
             self._action_stage_flush_failed = False
             with self._admission_lock:
                 self._recording_open = True
+                self._samples_left = round(duration_s * self.config.sample_rate) or None
+                self.duration_reached = False
                 self._accepting = True
             return self._data_path
 
@@ -1452,6 +1460,11 @@ class H5Recorder:
                 self.items.put_nowait(block)
             except queue.Full as exc:
                 raise RuntimeError("recording queue overflow; raw data integrity cannot be guaranteed") from exc
+            if self._samples_left is not None:
+                self._samples_left -= block.ai.shape[1]
+                if self._samples_left <= 0:
+                    self._accepting = False
+                    self.duration_reached = True  # the main loop closes the file
         with self._submit_stats_lock:
             self._submit_count += 1
             self._submit_wait_total_ns += waited
@@ -2052,6 +2065,9 @@ def ui_series(values: np.ndarray, downsample: int) -> list[list[float | None]]:
     ]
 
 
+MAX_PLOT_WAVEFORMS = 4  # rows kept for the controller plot
+
+
 class UiDisplayRing:
     """Fixed-size, globally decimated display-only sample window."""
 
@@ -2061,7 +2077,7 @@ class UiDisplayRing:
         self.ai = np.empty((2, self.capacity), dtype=np.float64)
         self.ao = np.empty((1, self.capacity), dtype=np.float64)
         self.preview = np.empty((1, self.capacity), dtype=np.float64)
-        self.threshold = np.empty((1, self.capacity), dtype=np.float64)
+        self.plot = np.empty((MAX_PLOT_WAVEFORMS, self.capacity), dtype=np.float64)
         self.next_write = 0
         self.count = 0
         self.last_source_index: Optional[int] = None
@@ -2093,7 +2109,7 @@ class UiDisplayRing:
         return pending
 
     def append(self, first_sample_index: int, ai: np.ndarray, ao: np.ndarray,
-               preview: np.ndarray, threshold: np.ndarray, step: int) -> int:
+               preview: np.ndarray, plot: np.ndarray, step: int) -> int:
         sample_count = ai.shape[1]
         if sample_count == 0:
             return 0
@@ -2116,7 +2132,7 @@ class UiDisplayRing:
             np.asarray(ai, dtype=np.float64)[:, offsets],
             np.asarray(ao, dtype=np.float64)[:, offsets],
             np.asarray(preview, dtype=np.float64)[:, offsets],
-            np.asarray(threshold, dtype=np.float64)[:, offsets],
+            np.asarray(plot, dtype=np.float64)[:, offsets],
         )
         old_pending = self.pending_count()
         point_count = int(source_indices.size)
@@ -2129,7 +2145,7 @@ class UiDisplayRing:
             self.ai[:] = arrays[0]
             self.ao[:] = arrays[1]
             self.preview[:] = arrays[2]
-            self.threshold[:] = arrays[3]
+            self.plot[:] = arrays[3]
             self.count = self.capacity
             self.next_write = 0
             return dropped
@@ -2148,13 +2164,13 @@ class UiDisplayRing:
         self.ai[:, self.next_write:self.next_write + first_count] = values[1][:, :first_count]
         self.ao[:, self.next_write:self.next_write + first_count] = values[2][:, :first_count]
         self.preview[:, self.next_write:self.next_write + first_count] = values[3][:, :first_count]
-        self.threshold[:, self.next_write:self.next_write + first_count] = values[4][:, :first_count]
+        self.plot[:, self.next_write:self.next_write + first_count] = values[4][:, :first_count]
         if second_count:
             self.sample_indices[:second_count] = values[0][first_count:]
             self.ai[:, :second_count] = values[1][:, first_count:]
             self.ao[:, :second_count] = values[2][:, first_count:]
             self.preview[:, :second_count] = values[3][:, first_count:]
-            self.threshold[:, :second_count] = values[4][:, first_count:]
+            self.plot[:, :second_count] = values[4][:, first_count:]
         self.next_write = (self.next_write + point_count) % self.capacity
         self.count += point_count
         return dropped
@@ -2164,13 +2180,13 @@ class UiDisplayRing:
         ai = self._chronological(self.ai)
         ao = self._chronological(self.ao)
         preview = self._chronological(self.preview)
-        threshold = self._chronological(self.threshold)
+        plot = self._chronological(self.plot)
         if self.emitted_through is not None and indices.size:
             new = indices > self.emitted_through
-            indices, ai, ao, preview, threshold = (
-                indices[new], ai[:, new], ao[:, new], preview[:, new], threshold[:, new]
+            indices, ai, ao, preview, plot = (
+                indices[new], ai[:, new], ao[:, new], preview[:, new], plot[:, new]
             )
-        return indices.copy(), ai.copy(), ao.copy(), preview.copy(), threshold.copy()
+        return indices.copy(), ai.copy(), ao.copy(), preview.copy(), plot.copy()
 
     def mark_emitted(self, sample_indices: np.ndarray) -> None:
         if sample_indices.size:
@@ -2286,11 +2302,14 @@ class ProcessingCore:
         self._feedback = ActuatorFeedback(True, "initial", armed=False)
         self._last_controller_generation = -1
         self._last_diagnostics: dict[str, Any] = {}
+        self._controller_plot: Optional[dict[str, Any]] = None
+        self._plot_error: Optional[str] = None
         self._recording_settings_cache: tuple[StateSnapshot, str] | None = None
         self._active_controller = initial_state.controller
         self._feature_signature: Optional[tuple[Any, ...]] = None
         self._source_interpretation_signature: Optional[tuple[Any, ...]] = None
         self._observed_calibration_epoch: Optional[int] = None
+        self._last_stim_sample = -1
         self._nonfinite_input_active = False
         self._actuator_lock = threading.RLock()
         self._last_pulse_events: tuple[Any, ...] = ()
@@ -2375,6 +2394,21 @@ class ProcessingCore:
             drained += 1
         return drained
 
+    def _artifact_mask(self, all_ai: np.ndarray, first: int, level_v: float) -> np.ndarray:
+        """True while the stimulus monitor (AI7) is high and for stimulation_recovery_ms after."""
+        # shortcut: needs the monitor wired to AO0; without it artifacts reach the controllers.
+        index = np.arange(first, first + all_ai.shape[1])
+        if all_ai.shape[0] < 3 or level_v <= 0:
+            return np.zeros(index.size, dtype=bool)
+        if first <= self._last_stim_sample:  # acquisition restarted its sample count
+            self._last_stim_sample = -1
+        # A quarter of the set level: the isolator input pulls 5 V down to 4.2 V.
+        high = np.abs(all_ai[2]) > level_v / 4
+        last_high = np.maximum.accumulate(np.where(high, index, self._last_stim_sample))
+        self._last_stim_sample = int(last_high[-1])
+        recovery = round(self.config.stimulation_recovery_ms * self.config.sample_rate / 1000)
+        return (last_high >= 0) & (index - last_high <= recovery)
+
     def drain_ao_notifications(self) -> int:
         """Flush queued scheduler facts without making a synthetic source block.
 
@@ -2440,10 +2474,7 @@ class ProcessingCore:
         if (snapshot.acquiring and self._last_source_end is not None
                 and source_sample_index < self._last_source_end):
             raise ValueError("out-of-order source block would rewind safety history")
-        # shortcut: no stimulus-artifact mask. A finite pulse starts when NI starts the
-        # task, with no known onset on the AI clock, so artifacts reach the controllers
-        # unmasked. Upgrade by masking from committed pulses plus the measured AO-to-AI latency.
-        stimulated = np.zeros(electrode_lfp_mv.shape[1], dtype=bool)
+        stimulated = self._artifact_mask(all_ai, source_sample_index, abs(snapshot.stim_gain))
         source_context_changed = bool(
             snapshot.acquiring and self._source_interpretation_signature is not None
             and source_interpretation_signature != self._source_interpretation_signature
@@ -2558,6 +2589,8 @@ class ProcessingCore:
             self._last_controller_generation = snapshot.generation
 
         diagnostics: dict[str, Any] = {}
+        self._controller_plot = None
+        plot_waveforms = np.full((MAX_PLOT_WAVEFORMS, self.config.chunk_size), np.nan)
         command = np.zeros((1, self.config.chunk_size), dtype=np.float64)
         controller_preview = np.zeros((1, self.config.chunk_size), dtype=np.float64)
         accounting_command = np.zeros(self.config.chunk_size, dtype=np.float64)
@@ -2600,6 +2633,7 @@ class ProcessingCore:
                 calibration_epoch=snapshot.calibration_epoch,
             )
             esn_ms = (time.perf_counter_ns() - started) / 1e6
+            self._controller_plot, plot_waveforms = self._prepare_plot(result.plot)
             diagnostics = dataclasses.asdict(result.diagnostics)
             diagnostics["source_sample_index"] = source_sample_index
             diagnostics["latest_sample_index"] = inp.latest_sample_index
@@ -2831,15 +2865,45 @@ class ProcessingCore:
 
         # Display-only proposed trigger waveform.
         preview = controller_preview if snapshot.controller != "none" else np.full_like(safe, np.nan)
-        threshold_preview = np.full_like(safe, np.nan)
         self._input_source_kind = ("electrode_mV" if input_is_electrode_mV else "ni_ai_raw_V")
         self._ui_input_signature = (
             tuple(snapshot.electrode_labels), int(snapshot.analysis_channel_index), labels, roles,
             int(input_analysis_channel), self._input_source_kind,
         )
-        self._publish_ui(electrode_lfp_mv, safe, preview, threshold_preview, snapshot, safety_reason)
+        self._publish_ui(electrode_lfp_mv, safe, preview, plot_waveforms, snapshot, safety_reason)
         self.sample_index = source_sample_index + self.config.chunk_size
         return raw, safe, esn_ms, safety_reason
+
+    def _prepare_plot(self, plot: Any) -> tuple[dict[str, Any], np.ndarray]:
+        """Split a controller's plot into a description and fixed-size waveform rows."""
+        rows = np.full((MAX_PLOT_WAVEFORMS, self.config.chunk_size), np.nan)
+        if plot is None:
+            return {"title": "Nothing to plot for this controller", "traces": []}, rows
+        try:
+            traces: list[dict[str, Any]] = []
+            row = 0
+            for trace in plot.traces:
+                values = np.asarray(trace.values, dtype=np.float64)
+                item: dict[str, Any] = {"label": str(trace.label), "axis": trace.axis}
+                if values.ndim == 0:
+                    item["level"] = float(values)
+                else:
+                    if row == MAX_PLOT_WAVEFORMS:
+                        raise ValueError(f"at most {MAX_PLOT_WAVEFORMS} waveforms can be plotted")
+                    if values.shape != (self.config.chunk_size,):
+                        raise ValueError(f"trace {trace.label!r} needs one value per sample")
+                    rows[row] = values
+                    item["row"] = row
+                    row += 1
+                traces.append(item)
+            return {"title": str(plot.title), "traces": traces}, rows
+        except Exception as exc:
+            # A mistake in a plot must never stop acquisition or stimulation.
+            message = f"Plot error: {exc}"
+            if message != self._plot_error:
+                self._plot_error = message
+                LOG.error("Controller %s", message)
+            return {"title": message, "traces": []}, np.full_like(rows, np.nan)
 
     def _recording_settings_json(self, snapshot: StateSnapshot) -> str:
         cached = self._recording_settings_cache
@@ -2866,7 +2930,7 @@ class ProcessingCore:
         self._recording_settings_cache = (snapshot, encoded)
         return encoded
 
-    def _publish_ui(self, ai: np.ndarray, ao: np.ndarray, preview: np.ndarray, threshold: np.ndarray,
+    def _publish_ui(self, ai: np.ndarray, ao: np.ndarray, preview: np.ndarray, plot: np.ndarray,
                     snapshot: StateSnapshot,
                     safety_reason: Optional[str]) -> None:
         raise NotImplementedError("Echo Chamber requires the off-thread UI processing core")
@@ -2879,7 +2943,7 @@ class UiJob:
     ai: np.ndarray
     ao: np.ndarray
     preview: np.ndarray
-    threshold: np.ndarray
+    plot: np.ndarray
     sample_indices: np.ndarray
     snapshot: StateSnapshot
     safety_reason: Optional[str]
@@ -2890,6 +2954,7 @@ class UiJob:
     display_jobs_replaced: int
     display_interpretation_generation: int
     display_window_capacity_points: int
+    controller_plot: Optional[dict[str, Any]]
 
 
 class AsyncUiProcessingCore(ProcessingCore):
@@ -2921,7 +2986,7 @@ class AsyncUiProcessingCore(ProcessingCore):
             self._ui_jobs.put_nowait(None)
         self._ui_thread.join(timeout=3.0)
 
-    def _publish_ui(self, ai: np.ndarray, ao: np.ndarray, preview: np.ndarray, threshold: np.ndarray,
+    def _publish_ui(self, ai: np.ndarray, ao: np.ndarray, preview: np.ndarray, plot: np.ndarray,
                     snapshot: StateSnapshot,
                     safety_reason: Optional[str]) -> None:
         # Keep only a fixed 100 ms source window of already-decimated display
@@ -2939,12 +3004,12 @@ class AsyncUiProcessingCore(ProcessingCore):
             self._display_interpretation_generation += 1
             self._display_interpretation_signature = signature
         self._display_overwritten_points += self._display_ring.append(
-            self.sample_index, ai, ao, preview, threshold, self._display_step
+            self.sample_index, ai, ao, preview, plot, self._display_step
         )
         now = time.perf_counter_ns()
         if (now - self.last_ui_ns) / 1e9 < self.config.ui_interval_s:
             return
-        sample_indices, display_ai, display_ao, display_preview, display_threshold = (
+        sample_indices, display_ai, display_ao, display_preview, display_plot = (
             self._display_ring.take_new_points()
         )
         replaced = False
@@ -2957,10 +3022,11 @@ class AsyncUiProcessingCore(ProcessingCore):
             self._display_jobs_replaced += 1
         self._display_sequence += 1
         job = UiJob(
-            display_ai, display_ao, display_preview, display_threshold, sample_indices,
+            display_ai, display_ao, display_preview, display_plot, sample_indices,
             snapshot, safety_reason, dict(self._last_diagnostics), self._input_source_kind,
             self._display_sequence, self._display_overwritten_points, self._display_jobs_replaced,
             self._display_interpretation_generation, self._display_capacity_points,
+            self._controller_plot,
         )
         self._display_ring.mark_emitted(sample_indices)
         self.last_ui_ns = now
@@ -2977,13 +3043,15 @@ class AsyncUiProcessingCore(ProcessingCore):
                 return
             try:
                 snapshot = job.snapshot
+                plot_traces = (job.controller_plot or {}).get("traces", ())
                 telemetry = self.telemetry.snapshot()
                 telemetry["recorder_submit_wait"] = self.recorder.submit_wait_snapshot()
                 packet = json.dumps(json_safe({
                     "ai": job.ai,
                     "ao": job.ao,
                     "trigger_preview": job.preview,
-                    "pulse_threshold_preview": job.threshold,
+                    "controller_plot": job.controller_plot,
+                    "controller_plot_values": job.plot[:sum("row" in item for item in plot_traces)],
                     "sample_indices": job.sample_indices,
                     "visual_sample_step": self._display_step,
                     "display_sequence": job.display_sequence,
@@ -3644,7 +3712,7 @@ async def websocket_handler(websocket: Any, state: RuntimeState, recorder: H5Rec
                         "controller_catalog": controller_catalog(),
                     })
                 elif name == "start_recording":
-                    recording_path = recorder.start(command.get("filename"))
+                    recording_path = recorder.start(command.get("filename"), command.get("duration_s", 0))
                     state.set_recording(True)
                     response_extra["filename"] = recording_path.name
                 elif name == "stop_recording":
@@ -4082,7 +4150,7 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
     initial = state.snapshot()
     hub.publish(json.dumps(json_safe({
         "ai": [[], []], "ao": [[]], "trigger_preview": [[]],
-        "pulse_threshold_preview": [[]], "sample_indices": [],
+        "controller_plot": None, "controller_plot_values": [], "sample_indices": [],
         "mode": initial.mode, "is_recording": initial.recording,
         "controller": initial.controller, "controller_ready": initial.controller_ready,
                     "controller_calibrated": initial.controller_calibrated,
@@ -4196,6 +4264,14 @@ async def run_application(args: argparse.Namespace, log_path: Path) -> int:
         while not shutdown.is_set():
             await asyncio.sleep(0.2)
             snapshot = state.snapshot()
+            if recorder.duration_reached:
+                recorder.duration_reached = False
+                state.set_recording(False)
+                try:
+                    await asyncio.to_thread(recorder.stop_recording)
+                    LOG.info("Recording stopped: requested duration reached")
+                except Exception:
+                    LOG.exception("Closing the timed recording failed")
             if snapshot.fault and not daq_thread.is_alive():
                 LOG.error("DAQ stopped in fault state: %s", snapshot.fault)
                 shutdown.set()

@@ -71,6 +71,7 @@
         .transport-controls { grid-area:transport; display:flex; justify-content:left; gap:.5rem; }
         .transport-button { width:42px; height:34px; padding:0; text-align:center; font-size:18px; line-height:1; }
         .transport-button.recording { color:#f87171; border-color:rgba(239,68,68,.65); }
+        #recording-duration { width:92px; text-align:center; font-variant-numeric:tabular-nums; }
         .header-filename { grid-area:filename; min-width:0; max-width:240px }
         .header-filename input { width:100%; }
         .header .status-badge { grid-area:status; text-align:center; align-self:stretch; vertical-align:middle; display:flex; align-items:center; justify-content:center; }
@@ -377,6 +378,10 @@
         <div class="transport-controls">
             <button id="btn-acq" class="transport-button" onclick="toggleAcquisition()" title="Start acquisition" aria-label="Start acquisition">▶</button>
             <button id="btn-rec" class="transport-button" onclick="toggleRecording()" title="Start recording" aria-label="Start recording">●</button>
+            <input id="recording-duration" type="text" value="00:00:00" maxlength="8" required
+                   pattern="[0-9]{2}:[0-5][0-9]:[0-5][0-9]" autocomplete="off" spellcheck="false"
+                   title="Recording length, HH:MM:SS. 00:00:00 records until you stop it."
+                   aria-label="Recording length, HH:MM:SS. 00:00:00 records until you stop it.">
         </div>
         <div class="header-filename">
             <input id="recording-filename" type="text" maxlength="80"
@@ -456,7 +461,7 @@
         <div class="chartsarea">
             <div id="chart-ai0" class="chart-box"></div>
             <div id="chart-ai1" class="chart-box"></div>
-            <div id="chart-activity" class="chart-box"></div>
+            <div id="chart-controller" class="chart-box"></div>
             <div id="chart-ao0" class="chart-box"></div>
         </div>
     </div>
@@ -497,13 +502,31 @@
 
     <script>
         // --- UPLOT SETUP (3 Stacked Charts) ---
-        let uplotAi0, uplotAi1, uplotActivity, uplotAo0;
+        let uplotAi0, uplotAi1, uplotController, uplotAo0;
+        let tArray = [];
+
+        // Normal auto-scale, except that stimulation artifacts are left out of the range.
+        // In the 2026-12-30 slice recordings real peaks stay below 16x the central 94 % of the
+        // signal and artifacts are above 50x.
+        function inputRange(u, min, max) {
+            if (min == null || max == null) return [min, max];
+            const sorted = u.data[1].filter((v, i) => i % 10 === 0 && v != null).sort((a, b) => a - b);
+            const cut = Math.floor(sorted.length * 0.03);
+            const low = sorted[cut], high = sorted[sorted.length - 1 - cut], span = high - low;
+            if (span > 0 && max - min > 20 * span) {
+                const inside = sorted.filter(v => v >= low - 5 * span && v <= high + 5 * span);
+                min = inside[0];
+                max = inside[inside.length - 1];
+            }
+            return uPlot.rangeNum(min, max, 0.1, true);
+        }
 
         function makeOpts(title, strokeColor) {
             return {
                 title: title,
                 width: 100, // Wait for resize
                 height: 100, // Wait for resize
+                padding: [null, 50, null, null], // room for a right axis, so all time axes line up
                 cursor: { sync: { key: "foo" } },
                 scales: { x: { time: false } },
                 series: [
@@ -520,19 +543,47 @@
             };
         }
 
-        uplotAi0 = new uPlot(makeOpts("Input 1", "#3b82f6"), [[], []], document.getElementById("chart-ai0"));
-        uplotAi1 = new uPlot(makeOpts("Input 2", "#10b981"), [[], []], document.getElementById("chart-ai1"));
-        function makeActivityOpts() {
-            const opts = makeOpts("Controller activity (normalized z)", "#f59e0b");
-            opts.series = [
-                {},
-                { label: "Activity z", stroke: "#f59e0b", width: 2 },
-                { label: "Target / upper", stroke: "#f87171", width: 1, dash: [5, 4] },
-                { label: "Lower", stroke: "#60a5fa", width: 1, dash: [5, 4] },
-            ];
+        function makeInputOpts(title, strokeColor) {
+            const opts = makeOpts(title, strokeColor);
+            opts.scales.y = { range: inputRange };
             return opts;
         }
-        uplotActivity = new uPlot(makeActivityOpts(), [[], [], [], []], document.getElementById("chart-activity"));
+        uplotAi0 = new uPlot(makeInputOpts("Input 1", "#3b82f6"), [[], []], document.getElementById("chart-ai0"));
+        uplotAi1 = new uPlot(makeInputOpts("Input 2", "#10b981"), [[], []], document.getElementById("chart-ai1"));
+
+        // Third chart: each controller says what to draw (StepResult.plot in Python).
+        let controllerPlotKey = null;
+        let controllerArrays = [];
+        function showControllerPlot(plot) {
+            const key = JSON.stringify([plot.title, plot.traces.map(t => [t.label, t.axis, t.row === undefined])]);
+            if (key === controllerPlotKey) return;
+            controllerPlotKey = key;
+            const box = document.getElementById("chart-controller");
+            const waveColors = ["#f59e0b", "#34d399", "#c084fc", "#f472b6"];
+            const levelColors = ["#f87171", "#60a5fa", "#94a3b8"];
+            let waves = 0, levels = 0;
+            const opts = makeOpts(plot.title, "#f59e0b");
+            opts.series = [{}, ...plot.traces.map(trace => ({
+                label: trace.label,
+                scale: trace.axis === "right" ? "right" : "y",
+                ...(trace.row !== undefined
+                    ? { stroke: waveColors[waves++ % waveColors.length], width: 2 }
+                    : { stroke: levelColors[levels++ % levelColors.length], width: 1, dash: [5, 4] })
+            }))];
+            if (plot.traces.some(trace => trace.axis === "right")) {
+                opts.padding[1] = 0;
+                opts.axes.push({ scale: "right", side: 1, size: 50, space: 15, stroke: "#94a3b8", grid: { show: false } });
+            }
+            uplotController?.destroy();
+            controllerArrays = plot.traces.map(() => new Array(tArray.length).fill(null));
+            uplotController = new uPlot(opts, [tArray, ...controllerArrays], box);
+            const legend = uplotController.root.querySelector('.u-legend');
+            if (legend) legend.style.display = 'block';
+            resizeCharts();
+        }
+        const EMPTY_PLOT = { title: "Controller plot", traces: [] };
+        showControllerPlot(EMPTY_PLOT);
+
         function makeAoOpts() {
             const opts = makeOpts("Trigger preview and physical AO (AO0; source time)", "#ef4444");
             opts.series = [
@@ -551,16 +602,19 @@
             let boxes = [
                 document.getElementById("chart-ai0"),
                 document.getElementById("chart-ai1"),
-                document.getElementById("chart-activity"),
+                document.getElementById("chart-controller"),
                 document.getElementById("chart-ao0")
             ];
 
-            [uplotAi0, uplotAi1, uplotActivity, uplotAo0].forEach((u, i) => {
+            [uplotAi0, uplotAi1, uplotController, uplotAo0].forEach((u, i) => {
+                if (!u) return;
                 let box = boxes[i];
-                u.setSize({
-                    width: box.clientWidth,
-                    height: box.clientHeight
-                });
+                const width = box.clientWidth;
+                u.root.style.width = `${width}px`; // so the legend wraps as it will be shown
+                // Leave room for the title and legend, which uPlot adds outside this height.
+                const extra = [...u.root.querySelectorAll('.u-title, .u-legend')]
+                    .reduce((sum, el) => sum + el.offsetHeight, 0);
+                u.setSize({ width, height: Math.max(60, box.clientHeight - extra) });
             });
         }
 
@@ -572,20 +626,13 @@
         const MAX_SECONDS = 5;
         let downsampledFS = 2000;
 
-        let tArray = [];
         let ai0Array = [];
         let ai1Array = [];
         let ao0Array = [];
         let previewArray = [];
-        let thresholdArray = [];
-        let activityTArray = [];
-        let activityZArray = [];
-        let activityTargetArray = [];
-        let activityLowerArray = [];
         let displayInterpretationGeneration = null;
         let lastDisplaySampleIndex = null;
         let lastDisplaySequence = null;
-        let lastActivityDisplaySequence = null;
 
         // UI STATE
         let isRecording = false;
@@ -707,11 +754,9 @@
                         if (displayInterpretationGeneration !== null &&
                             displayInterpretationGeneration !== msg.display_interpretation_generation) {
                             tArray = []; ai0Array = []; ai1Array = []; ao0Array = [];
-                            previewArray = []; thresholdArray = [];
-                            activityTArray = []; activityZArray = [];
-                            activityTargetArray = []; activityLowerArray = [];
+                            previewArray = [];
+                            controllerArrays = controllerArrays.map(() => []);
                             lastDisplaySampleIndex = null;
-                            lastActivityDisplaySequence = null;
                         }
                         displayInterpretationGeneration = msg.display_interpretation_generation;
                     }
@@ -798,7 +843,10 @@
                     let ai1 = (msg.ai || [[], []])[1] || [];
                     let ao0 = (msg.ao || [[]])[0] || [];
                     let preview = (msg.trigger_preview || [[]])[0];
-                    let threshold = (msg.pulse_threshold_preview || [[]])[0];
+                    if (msg.controller_plot) showControllerPlot(msg.controller_plot);
+                    else if (controllerId === 'none') showControllerPlot(EMPTY_PLOT);
+                    const plotTraces = msg.controller_plot?.traces || [];
+                    const plotValues = msg.controller_plot_values || [];
                     let numPoints = ai0.length;
                     if (!numPoints) return;
                     let sampleIds = msg.sample_indices || [];
@@ -815,7 +863,10 @@
                         ai1Array.push(ai1[i]);
                         ao0Array.push(ao0[i]);
                         previewArray.push(preview[i] ?? null);
-                        thresholdArray.push(threshold[i] ?? null);
+                        controllerArrays.forEach((array, index) => {
+                            const trace = plotTraces[index];
+                            array.push((trace?.row !== undefined ? plotValues[trace.row]?.[i] : trace?.level) ?? null);
+                        });
                         if (sampleIndex !== null) lastDisplaySampleIndex = sampleIndex;
                     }
                     // Clip on source time, so omitted display packets do not
@@ -829,52 +880,14 @@
                         ai1Array = ai1Array.slice(firstVisible);
                         ao0Array = ao0Array.slice(firstVisible);
                         previewArray = previewArray.slice(firstVisible);
-                        thresholdArray = thresholdArray.slice(firstVisible);
+                        controllerArrays = controllerArrays.map(array => array.slice(firstVisible));
                     }
 
                     // Plot immediately directly from standard JS arrays
                     uplotAi0.setData([tArray, ai0Array]);
                     uplotAi1.setData([tArray, ai1Array]);
+                    uplotController.setData([tArray, ...controllerArrays]);
                     uplotAo0.setData([tArray, previewArray, ao0Array]);
-
-                    if (sampleIds.length) {
-                        const diagnostics = msg.controller_diagnostics || {};
-                        const activityTime = sampleIds[sampleIds.length - 1] / rawFs;
-                        if (lastActivityDisplaySequence !== null &&
-                            typeof msg.display_sequence === 'number' &&
-                            msg.display_sequence > lastActivityDisplaySequence + 1) {
-                            activityTArray.push(activityTime - 1 / (msg.fs || downsampledFS));
-                            activityZArray.push(null); activityTargetArray.push(null); activityLowerArray.push(null);
-                        }
-                        const activityZ = diagnostics.z_score !== null && diagnostics.z_score !== undefined &&
-                            Number.isFinite(Number(diagnostics.z_score)) ? Number(diagnostics.z_score) : null;
-                        let activityTarget = null;
-                        let activityLower = null;
-                        if (msg.controller === 'rule') {
-                            activityTarget = Number(msg.controller_settings?.upper_z ?? 3);
-                            activityLower = Number(msg.controller_settings?.lower_z ?? 1.5);
-                        } else if (msg.controller === 'pid') {
-                            activityTarget = Number(msg.controller_settings?.target_z ?? 0);
-                        }
-                        activityTArray.push(activityTime);
-                        activityZArray.push(activityZ);
-                        activityTargetArray.push(activityTarget);
-                        activityLowerArray.push(activityLower);
-                        if (typeof msg.display_sequence === 'number') {
-                            lastActivityDisplaySequence = msg.display_sequence;
-                        }
-                        const cutoff = activityTime - MAX_SECONDS;
-                        let firstActivityVisible = 0;
-                        while (firstActivityVisible < activityTArray.length &&
-                               activityTArray[firstActivityVisible] < cutoff) firstActivityVisible++;
-                        if (firstActivityVisible) {
-                            activityTArray = activityTArray.slice(firstActivityVisible);
-                            activityZArray = activityZArray.slice(firstActivityVisible);
-                            activityTargetArray = activityTargetArray.slice(firstActivityVisible);
-                            activityLowerArray = activityLowerArray.slice(firstActivityVisible);
-                        }
-                    }
-                    uplotActivity.setData([activityTArray, activityZArray, activityTargetArray, activityLowerArray]);
 
                 } catch (err) {
                     console.error("RX Err:", err);
@@ -1079,6 +1092,7 @@
             const analysisLocked = !editableFieldsInitialized || isArmed || isRecording || analysisInputPending;
             if (analysisInput.disabled !== analysisLocked) analysisInput.disabled = analysisLocked;
             if (recordingFilename) recordingFilename.disabled = isRecording;
+            document.getElementById('recording-duration').disabled = isRecording;
             ['hardware-device','hardware-ai0','hardware-ai1','hardware-ao0','apply-hardware',
              'hardware-gain0','hardware-gain1','apply-gains'].forEach(id => {
                 const el = document.getElementById(id); if (el) el.disabled = isRecording || !hardwareState;
@@ -1166,7 +1180,11 @@
                 let cmd = isRecording ? 'stop_recording' : 'start_recording';
                 let payload = { command: cmd };
                 if (!isRecording) {
+                    const duration = document.getElementById('recording-duration');
+                    if (!duration.reportValidity()) return;
+                    const [hours, minutes, seconds] = duration.value.split(':').map(Number);
                     payload.filename = document.getElementById('recording-filename').value;
+                    payload.duration_s = hours * 3600 + minutes * 60 + seconds;
                 }
                 ws.send(JSON.stringify(payload));
             }

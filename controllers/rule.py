@@ -3,7 +3,8 @@ from __future__ import annotations
 import numpy as np
 
 from .calibration import CausalEnvelope
-from .types import ControllerAction, ControllerDiagnostics, ControllerInput, StepResult
+from .types import (ControllerAction, ControllerDiagnostics, ControllerInput, ControllerPlot,
+                    PlotTrace, StepResult)
 
 
 class RuleController:
@@ -79,4 +80,7 @@ class RuleController:
             bool(np.all(self.envelope.feature_valid_mask)), self.envelope.feature_recovery_samples,
             self.envelope.feature_recovery_remaining_samples, self.envelope.last_stimulated_sample_count,
             self.envelope.last_feature_invalid_sample_count)
-        return StepResult(action, diag)
+        return StepResult(action, diag, ControllerPlot("Activity envelope (SD above baseline)", (
+            PlotTrace("Activity", z),
+            PlotTrace("Trigger (upper)", self.upper_z),
+            PlotTrace("Re-arm (lower)", self.lower_z))))

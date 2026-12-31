@@ -257,7 +257,10 @@ are selected in Advanced Settings. `--device`, `--ai`, and `--ao` remain
 available for reproducible scripted runs.
 
 Wire the AO output to `ai7` as well as to the isolator: by default it is recorded
-as `signals/actual_stim_monitor_V`, the pulse that physically went out. Use
+as `signals/actual_stim_monitor_V`, the pulse that physically went out. The same
+channel hides the stimulation artifact from Rule, PID and Test: samples during the pulse
+and for `stimulation_recovery_ms` (5 ms) after it are ignored. Without AI7 wired to AO0
+nothing is hidden. The ESN controller does not use this mask. Use
 `--stim-monitor-ai <channel>` for another input, or `--stim-monitor-ai ""` for none.
 
 The profile records these confirmed-pending-test assumptions: amplifier gain
@@ -282,8 +285,16 @@ isolation, current/charge protection, an emergency stop, or bench observation.
 The main interface follows the experiment workflow: optionally name and start a
 recording, enter closed-loop preview, select a controller, then explicitly arm
 physical AO. Recording is independent and remains available while output is
-armed. Controller selection and controller/trigger settings are locked while
+armed. The HH:MM:SS field next to the record button sets how much data to record;
+`00:00:00` (default) records until you stop it. The time counts recorded data, so a
+paused acquisition does not use it up. Controller selection and controller/trigger settings are locked while
 armed; returning to open-loop automatically disarms output.
+
+The third chart belongs to the selected controller. Rule-based and Periodic pulsing
+(closed-loop) show the activity envelope with their thresholds, PID adds the pulse rate it
+requests (right axis), ESN shows its generated waveform with the detection threshold, and
+Test shows the input with its threshold. [Your own controller](docs/custom_controllers.md)
+chooses what to draw there.
 
 The main interface contains editable names for both acquired inputs. Their
 defaults are the selected physical channel names (`AI0`, `AI1`, and so on), and
@@ -312,6 +323,13 @@ The rule controller triggers above 3 standard deviations and rearms below
 Periodic pulsing (open-loop) ignores the input and pulses at a fixed frequency (up to
 20 Hz), as a control condition. It still needs Closed-Loop mode, because only that
 mode lets a controller drive the output.
+
+Periodic pulsing (closed-loop) waits for a seizure-like event and then pulses at the
+chosen frequency (up to 20 Hz) until activity calms down. It starts at the third
+discharge above 8 SD within 1 s, and stops when the last 5 s hold at most one discharge.
+All of these are settings. Calibrate it in a quiet stretch and keep AI7 wired to AO0:
+without AI7 it counts its own artifacts as discharges and, at 0.4 Hz or more, may never
+stop. There is no maximum duration.
 
 Rule and PID output stays disarmed until baseline calibration and the AO drain
 complete. If something abnormal happens during calibration (a seizure-like event, for
